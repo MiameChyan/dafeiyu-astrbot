@@ -7,6 +7,10 @@
   消息前会加一行说明，让她知道看到了但没回。
 - 指令（/、.、。开头）和群聊不受影响；插件自身出错时一律放行原消息。
 优先级低于 face_convert（它先把表情、图片翻译成文字），所以合并的是翻译后的文本。
+
+群聊机器人冷却（bot_guard.py）：别的机器人一直找她时，回过一次就冷却一阵；冷却中机器人
+说的话先攒着，冷却一到合成一条让她回一次。在 face_convert 和 group_chat_plus 之前执行
+（优先级 1），攒着的消息不会各自触发回复；出错时把攒下的并进来放行，不丢消息。
 """
 import asyncio
 import random
@@ -18,21 +22,24 @@ from astrbot.api.star import Context, Star, register
 
 try:
     from . import rhythm as R
+    from . import bot_guard as BG
 except ImportError:  # 测试里按文件加载
     import rhythm as R
+    import bot_guard as BG
 
 
 @register(
     "astrbot_plugin_chat_rhythm",
     "dafeiyu-tools",
-    "私聊连发合并、纯表情包按概率不回，让回复节奏更像真人",
-    "1.0.0",
+    "私聊连发合并、纯表情包按概率不回、群聊机器人冷却，让回复节奏更像真人",
+    "1.1.0",
 )
 class ChatRhythmPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
         self.settings = R.Settings.from_config(config)
         self.state = R.RhythmState()
+        self.guard = BG.BotGuard(BG.GuardSettings.from_config(config))
         self._clock = time.monotonic
         self._sleep = asyncio.sleep
         self._random = random.random
@@ -102,6 +109,153 @@ class ChatRhythmPlugin(Star):
             logger.info(f"[chat_rhythm] 带上没回的表情包说明：{note}")
             if hasattr(event.message_obj, "message_str"):
                 event.message_obj.message_str = event.message_str
+
+    # ---------------------------------------------------------------- 群聊机器人冷却
+    # 优先级 1：在 face_convert（0）和 group_chat_plus（-1）之前，拦下的消息不会触发回复。
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=1)
+    async def on_group_message(self, event: AstrMessageEvent):
+        try:
+            await self._guard_group(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[chat_rhythm] 机器人冷却出错，放行原消息：{type(e).__name__}: {e}")
+            self._release_gathered(event)
+
+    @filter.after_message_sent()
+    async def on_message_sent(self, event: AstrMessageEvent):
+        try:
+            info = self._group_sender(event)
+            if info is None:
+                return
+            g, uid, names, exempt = info
+            to_bot = self.guard.is_bot(g, uid, names, self._clock(), exempt)
+            self.guard.on_sent(g, self._clock(), to_bot)
+            if to_bot:
+                logger.info(f"[chat_rhythm] 接了机器人 {uid} 的话，群 {g} 进入冷却")
+        except Exception as e:
+            logger.warning(f"[chat_rhythm] 记录发送失败：{type(e).__name__}: {e}")
+
+    def _group_sender(self, event):
+        """群消息的 (群号, 发送者, 名字们, 是否豁免)；不是群消息、或是她自己发的，返回 None。"""
+        if event.is_private_chat():
+            return None
+        g = str(event.get_group_id() or "")
+        uid = str(event.get_sender_id() or "")
+        if not g or not uid or uid == str(event.get_self_id()):
+            return None
+        names = [event.get_sender_name() or ""]
+        raw = getattr(event.message_obj, "raw_message", None)
+        sender = raw.get("sender") if hasattr(raw, "get") else None
+        if hasattr(sender, "get"):
+            names += [str(sender.get("card") or ""), str(sender.get("nickname") or "")]
+        exempt = uid in self._admins()
+        return g, uid, [n for n in names if n], exempt
+
+    def _admins(self) -> set:
+        try:
+            cfg = self.context.get_config() if self.context is not None else None
+            return {str(a).strip() for a in ((cfg or {}).get("admins_id") or [])}
+        except Exception:
+            return set()
+
+    @staticmethod
+    def _is_self_at(c, self_id) -> bool:
+        return type(c).__name__ == "At" and str(getattr(c, "qq", "")) == str(self_id)
+
+    async def _guard_group(self, event) -> None:
+        if not self.guard.s.enable:
+            return
+        raw = getattr(event.message_obj, "raw_message", None)
+        if not hasattr(raw, "get") or raw.get("post_type") != "message" or raw.get("reach_out_thought"):
+            return
+        info = self._group_sender(event)
+        if info is None:
+            return
+        g, uid, names, exempt = info
+        now = self._clock()
+        text = (event.message_str or "").strip()
+        self_id = str(event.get_self_id())
+        comps = list(getattr(event.message_obj, "message", None) or [])
+        addressed = any(
+            self._is_self_at(c, self_id)
+            or (type(c).__name__ == "Reply" and str(getattr(c, "sender_id", "")) == self_id)
+            for c in comps
+        )
+        self.guard.observe(g, uid, text, addressed, now, exempt)
+        if not self.guard.is_bot(g, uid, names, now, exempt):
+            self.guard.on_human(g)
+            self._attach_note(event, g, now)
+            return
+        name = names[0] if names else uid
+        if self.guard.turns_exhausted(g):
+            # 连着接了 max_turns 轮：等真人说话，这期间的话只留说明
+            self.guard.hold(g, name, text, now)
+            event.stop_event()
+            logger.info(f"[chat_rhythm] 已连着接了机器人 {self.guard.s.max_turns} 轮，{uid} 这句等真人说话后再提")
+            return
+        if not self.guard.should_hold(g, now):
+            self._attach_note(event, g, now)
+            return
+        # 冷却中：攒着，冷却一到由领头消息带着全部内容回一次
+        entry = BG.Gathered(name=name, text=text, components=comps, at=now)
+        if not self.guard.gather(g, event, entry, is_alive=lambda ev: not ev.is_stopped()):
+            event.stop_event()
+            logger.info(f"[chat_rhythm] 机器人 {uid} 的话在冷却中，先攒着")
+            return
+        logger.info(f"[chat_rhythm] 机器人 {uid} 的话在冷却中，攒到冷却结束再一起回")
+        while True:
+            release = self.guard.release_at(g)
+            if release is None or self._clock() >= release:
+                break
+            if event.is_stopped():
+                self.guard.drop_pending(g, event)
+                logger.info("[chat_rhythm] 攒着的机器人消息被打断，改成下一条消息里的说明")
+                return
+            await self._sleep(self.guard.s.tick_seconds)
+        self._release_gathered(event)
+        self._attach_note(event, g, self._clock())
+
+    def _release_gathered(self, event) -> None:
+        """把本群攒下的机器人消息并进领头消息后放行；不是领头就什么都不做。出错也不丢消息。"""
+        try:
+            g = str(event.get_group_id() or "")
+            batch = self.guard.pending.get(g)
+            if batch is None or batch[0] is not event:
+                return
+            self.guard.take_pending(g)
+            entries = batch[1]
+            if len(entries) < 2:
+                return
+            from astrbot.api.message_components import Plain
+            text, comps = BG.merge_gathered(entries, str(event.get_self_id()), self._is_self_at, Plain)
+            event.message_str = text
+            event.message_obj.message = comps
+            if hasattr(event.message_obj, "message_str"):
+                event.message_obj.message_str = text
+            logger.info(f"[chat_rhythm] 冷却期间攒了 {len(entries)} 条机器人消息，合在一起回")
+        except Exception as e:
+            logger.warning(f"[chat_rhythm] 合并攒下的消息失败：{type(e).__name__}: {e}")
+
+    def _attach_note(self, event, g, now) -> None:
+        note = self.guard.pop_note(g, now)
+        if note:
+            self._append_note(event, note)
+            logger.info(f"[chat_rhythm] 带上没接的机器人消息说明：{note}")
+
+    @staticmethod
+    def _append_note(event, note: str) -> None:
+        # group_chat_plus 从消息链取文字，所以说明要加进消息链，message_str 也同步
+        event.message_str = ((event.message_str or "") + "\n" + note).strip()
+        if hasattr(event.message_obj, "message_str"):
+            event.message_obj.message_str = event.message_str
+        try:
+            from astrbot.api.message_components import Plain
+        except ImportError:
+            return
+        chain = getattr(event.message_obj, "message", None)
+        if isinstance(chain, list):
+            chain.append(Plain("\n" + note))
 
     def _absorb(self, event, burst) -> None:
         if len(burst.entries) < 2:
