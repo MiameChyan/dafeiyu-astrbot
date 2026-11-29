@@ -5,6 +5,7 @@
 - 起因：AstrBot 唤醒前缀含“/”（搭档要用 /授权、/心跳、/lmem、/sid）。11-29 群友发给幽幽子的 `/今日运势` 叫醒了她，没命中她的指令就整句交给模型，她调用骰子替人投了 jrrp，群友说“这机器人这么玩”“魔了”。另外点幽幽子按钮发出的空消息（`openqq_element` 解析不了）被 face_convert 标成“（喊了你一声）”，她以为一直有人叫她。
 - chat_rhythm 新增 `wake_guard.py`：群聊里原文以“/”开头、没有 @ 或引用她、没提她的名字，而且 `activated_handlers` 里没有指令类过滤器（CommandFilter / CommandGroupFilter / RegexFilter）时，撤掉 `is_at_or_wake_command` 和 `is_wake`，不交给模型；消息不拦。开关 `wake_guard_enable`（默认开）。
 - face_convert：“（喊了你一声）”改看 `is_at_or_wake_command`。`is_wake` 只要任何插件过滤器通过就会被置真，不能代表真被叫到。
+- 线上（2026-11-29）：从 main（`84792cf`）部署。部署前核对线上 chat_rhythm v1.1.0、face_convert v1.3.3 与合并前源码逐字一致，旧插件备份到数据卷 `plugins_backup_20261129_slash_wake/`；复制后逐文件比对一致。只重启 AstrBot 容器，日志确认 chat_rhythm v1.2.0、face_convert v1.3.4 已加载、OneBot 已重新连上，`wake_guard_enable` 按默认值生成为开。实际拦截效果要看下次有人发 /今日运势 之类时的日志（“斜杠指令不是发给她的”）。
 
 ## 未发布 · 人格 v0.16：少说 LLM 腔（2026-11-29）
 
