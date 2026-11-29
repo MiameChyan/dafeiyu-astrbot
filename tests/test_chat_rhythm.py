@@ -214,10 +214,20 @@ class _Star:
 class _Filter:
     class EventMessageType:
         ALL = "all"
+        GROUP_MESSAGE = "group"
 
     @staticmethod
     def event_message_type(*a, **k):
         return lambda f: f
+
+    @staticmethod
+    def after_message_sent(*a, **k):
+        return lambda f: f
+
+
+class Plain:
+    def __init__(self, text):
+        self.text = text
 
 
 class _Logger:
@@ -238,7 +248,10 @@ _stub("astrbot.api.event", AstrMessageEvent=object, filter=_Filter)
 _stub("astrbot.api.star", Context=object, Star=_Star, register=lambda *a, **k: (lambda c: c))
 sys.modules["astrbot.api"].event = sys.modules["astrbot.api.event"]
 sys.modules["astrbot.api"].star = sys.modules["astrbot.api.star"]
+if not hasattr(sys.modules.get("astrbot.api.message_components"), "Plain"):
+    _stub("astrbot.api.message_components", Plain=Plain)  # 别的测试已经放了空壳就沿用
 sys.modules["rhythm"] = rhythm
+bot_guard = _load("bot_guard", os.path.join(PLUGIN, "bot_guard.py"))
 main = _load("chat_rhythm_main", os.path.join(PLUGIN, "main.py"))
 
 
