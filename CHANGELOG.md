@@ -7,6 +7,14 @@
 - face_convert：“（喊了你一声）”改看 `is_at_or_wake_command`。`is_wake` 只要任何插件过滤器通过就会被置真，不能代表真被叫到。
 - 线上（2026-11-29）：从 main（`84792cf`）部署。部署前核对线上 chat_rhythm v1.1.0、face_convert v1.3.3 与合并前源码逐字一致，旧插件备份到数据卷 `plugins_backup_20261129_slash_wake/`；复制后逐文件比对一致。只重启 AstrBot 容器，日志确认 chat_rhythm v1.2.0、face_convert v1.3.4 已加载、OneBot 已重新连上，`wake_guard_enable` 按默认值生成为开。实际拦截效果要看下次有人发 /今日运势 之类时的日志（“斜杠指令不是发给她的”）。
 
+## 未发布 · group_chat_plus 私聊模块导入修复（本地补丁，2026-11-29）
+
+- 起因：每次启动日志都有 `Plugin astrbot_plugin_group_chat_plus failed to import ... No module named '...private_chat_utils._session_guard'`，随后 AstrBot 的重试显示“recovered”。复现发现重试能过只是因为第一次失败时叶子模块已进缓存：`private_chat_utils` 包本身从没初始化完成，私聊的转发消息解析、内容过滤、`set_debug_mode` 等都没加载。
+- 上游 V1.2.3.hotfix.2 两处导入写错（插件不在本仓库，补丁直接改在 `deploy-windows/data/plugins/` 里，升级插件会被覆盖，需要重打）：
+  - `private_chat/private_chat_utils/private_chat_context_manager.py`：`from ._session_guard` → `from .private_chat_session_guard`（该目录下的文件名带 `private_chat_` 前缀，内容与 `utils/_session_guard.py` 一致，只会往日志打一段开源声明）。
+  - `private_chat/private_chat_utils/private_chat_forward_message_parser.py`：`from astrbot_plugin_group_chat_plus.utils...` → `from ...utils...`（AstrBot 不把 `data/plugins` 放进 `sys.path`，裸包名导入不了）。
+- 验证：在容器里用全新的 Python 进程导入插件 `main`，一次通过，`private_chat_utils` 的全部导出都在；私聊和群聊用的是同一个 `ForwardMessageParser` 类。需要重启 AstrBot 容器才会生效。
+
 ## 未发布 · 人格 v0.16：少说 LLM 腔（2026-11-29）
 
 - 起因：统计 11-17～11-29 线上 305 条回复：“记住了”“这句我收下了”“我一直在”“我安静一点”这类宣布自己要做什么的话反复出现；“被你这么一说 / 这么一想”“原来是……呀”开头 35 次；几乎每条都是“唔姆、转述、不过、感想、问句”的同一个结构；回复中位长度 64 字、没有一条在 8 字以内，群友却常常只回几个字；还常谈自己“一句一句说”。其中“记下来”直接来自提示词示例“这句我要记下来”和课程 L1 的“我都记着”。
