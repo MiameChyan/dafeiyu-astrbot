@@ -7,6 +7,7 @@
 - 冷却像人一样“攒着一起回”：她真正发出一条接机器人的回复后（`after_message_sent`），同一个群 30 秒内机器人说的话不马上接；第一条领头等到冷却结束，后面的交给它，最后合成一条（多个人说时每行带名字，消息链里保留一个 @ 她）交给她回一次。默认不限轮数，只靠冷却控频率；`bot_max_turns` > 0 时连接满这么多轮要等真人说话，期间的话留一行“[刚才 X 又说了 N 句，你没接：……]”说明。领头在等待中被别的插件停掉时，攒下的话也转成这行说明，不丢。
 - 群消息处理器优先级 1，在 face_convert（0）和 group_chat_plus（-1）之前；出错一律放行。私聊逻辑不变。
 - 配套的 group_chat_plus 配置改动（部署时做，先备份）：`group_wait_window_at_mode` force_close → intercept、`group_wait_window_timeout_ms` 4000 → 6000、`concurrent_mode` legacy → smart，让连发的几条 @ 并进一次回复，按完整上下文回。
+- 线上（2026-11-29）：从 main（`db032c6`）部署。部署前核对线上 chat_rhythm 与 v1.0.0 源码逐字一致，旧插件备份为数据卷里的 `plugins_backup_chat_rhythm_v100_20261129`；group_chat_plus 配置备份为 `astrbot_plugin_group_chat_plus_config.json.bak_before_bot_guard_20261129` 后改上面三项，读回一致。只重启 AstrBot 容器，日志确认 chat_rhythm v1.1.0 已加载、OneBot 已重新连上；新配置项按默认值生成（冷却 30 秒、不限轮数）。冷却与合并的实际效果要看下次机器人对聊的日志（“进入冷却”“合在一起回”）。
 
 ## 未发布 · 人格 v0.15：唔姆放宽、照实说记得的人（2026-11-24）
 
