@@ -14,5 +14,6 @@
   "bot_always_ids": {"type": "list", "items": {"type": "string"}, "default": [], "description": "一定是机器人的 QQ 号", "hint": "手动指定，优先级最高。"},
   "bot_never_ids": {"type": "list", "items": {"type": "string"}, "default": [], "description": "一定不是机器人的 QQ 号", "hint": "误判时把真人加进来。搭档（管理员）本来就不会被当成机器人。"},
   "bot_flag_ttl_seconds": {"type": "float", "default": 1800.0, "description": "机器人判定有效期", "hint": "靠行为认出来的机器人（60 秒内连续 @ 她 3 次算一轮可疑，三轮才认定；她刚说完就以不可能的打字速度回来也算一分），这么久没有新的可疑行为就自动解除。"},
-  "bot_note_ttl_seconds": {"type": "float", "default": 600.0, "description": "没接的话提醒时效", "hint": "攒着的话万一没能合并放行（被别的插件拦下，或设了轮数上限），这段时间内会在群里下一条消息后补一行说明；超过就不提。"}
+  "bot_note_ttl_seconds": {"type": "float", "default": 600.0, "description": "没接的话提醒时效", "hint": "攒着的话万一没能合并放行（被别的插件拦下，或设了轮数上限），这段时间内会在群里下一条消息后补一行说明；超过就不提。"},
+  "wake_guard_enable": {"type": "bool", "default": true, "description": "斜杠指令不误唤醒", "hint": "群里以“/”开头、没命中她的任何指令、也没 @ 她或提她名字的消息（多半是发给别的机器人的，比如 /今日运势），不叫醒她。她自己的 /授权、/心跳 等指令不受影响。"}
 }

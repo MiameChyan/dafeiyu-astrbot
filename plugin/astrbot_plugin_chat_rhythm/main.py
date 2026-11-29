@@ -11,6 +11,9 @@
 群聊机器人冷却（bot_guard.py）：别的机器人一直找她时，回过一次就冷却一阵；冷却中机器人
 说的话先攒着，冷却一到合成一条让她回一次。在 face_convert 和 group_chat_plus 之前执行
 （优先级 1），攒着的消息不会各自触发回复；出错时把攒下的并进来放行，不丢消息。
+
+斜杠误唤醒（wake_guard.py）：群里发给别的机器人的 /指令（没命中她的指令、没叫她）只撤掉唤醒标记，
+不交给模型；消息本身不拦。
 """
 import asyncio
 import random
@@ -23,16 +26,20 @@ from astrbot.api.star import Context, Star, register
 try:
     from . import rhythm as R
     from . import bot_guard as BG
+    from . import wake_guard as WG
 except ImportError:  # 测试里按文件加载
     import rhythm as R
     import bot_guard as BG
+    import wake_guard as WG
+
+SELF_NAMES = ("大肥鱼", "伽拉忒亚", "Galatea", "galatea")
 
 
 @register(
     "astrbot_plugin_chat_rhythm",
     "dafeiyu-tools",
     "私聊连发合并、纯表情包按概率不回、群聊机器人冷却，让回复节奏更像真人",
-    "1.1.0",
+    "1.2.0",
 )
 class ChatRhythmPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -40,6 +47,8 @@ class ChatRhythmPlugin(Star):
         self.settings = R.Settings.from_config(config)
         self.state = R.RhythmState()
         self.guard = BG.BotGuard(BG.GuardSettings.from_config(config))
+        cfg = config if hasattr(config, "get") else {}
+        self.wake_guard_enable = bool(cfg.get("wake_guard_enable", True))
         self._clock = time.monotonic
         self._sleep = asyncio.sleep
         self._random = random.random
@@ -115,6 +124,10 @@ class ChatRhythmPlugin(Star):
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=1)
     async def on_group_message(self, event: AstrMessageEvent):
         try:
+            self._unwake_foreign_slash(event)
+        except Exception as e:
+            logger.warning(f"[chat_rhythm] 斜杠判断出错，放行原消息：{type(e).__name__}: {e}")
+        try:
             await self._guard_group(event)
         except asyncio.CancelledError:
             raise
@@ -158,6 +171,27 @@ class ChatRhythmPlugin(Star):
             return {str(a).strip() for a in ((cfg or {}).get("admins_id") or [])}
         except Exception:
             return set()
+
+    def _unwake_foreign_slash(self, event) -> None:
+        """发给别的机器人的斜杠指令（没命中她的指令、也没叫她）：不让它叫醒模型。
+        只改唤醒标记，不拦消息，其他插件照常看得到；group_chat_plus 本来就跳过斜杠消息。"""
+        if not self.wake_guard_enable or event.is_private_chat():
+            return
+        if not getattr(event, "is_at_or_wake_command", False):
+            return
+        comps = list(getattr(event.message_obj, "message", None) or [])
+        self_id = str(event.get_self_id())
+        addressed = any(
+            self._is_self_at(c, self_id)
+            or (type(c).__name__ == "Reply" and str(getattr(c, "sender_id", "")) == self_id)
+            for c in comps
+        )
+        text = WG.first_text(comps)
+        handlers = event.get_extra("activated_handlers") if hasattr(event, "get_extra") else None
+        if WG.slash_meant_for_others(text, addressed, handlers, SELF_NAMES):
+            event.is_at_or_wake_command = False
+            event.is_wake = False
+            logger.info(f"[chat_rhythm] 斜杠指令不是发给她的，不叫醒：{text[:20]}")
 
     @staticmethod
     def _is_self_at(c, self_id) -> bool:
