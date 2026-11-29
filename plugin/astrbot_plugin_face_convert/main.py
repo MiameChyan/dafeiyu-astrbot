@@ -162,7 +162,7 @@ async def run_bounded(
     "astrbot_plugin_face_convert",
     "dafeiyu-tools",
     "把 LLM 回复中的 [流泪][doge] 等文字表情自动转换为真实 QQ 表情段",
-    "1.3.2",
+    "1.3.4",
 )
 class FaceConvertPlugin(Star):
     # 静默暗号只在“整条回复就是它”时生效；正常解释这个标记时不能吞整条。
@@ -767,7 +767,9 @@ class FaceConvertPlugin(Star):
                         event.message_str = f"[{tag}] {text}"
                         event.set_extra("_fy_tagged", True)
                         logger.info(f"[face_convert] 身份标记: {tag}")
-                    elif is_group and event.is_wake and not any(
+                    # 用 is_at_or_wake_command（真被叫到）而不是 is_wake：任何插件过滤器通过都会把
+                    # is_wake 置真，点别的机器人按钮发出的空消息也会被误标成“喊了你一声”。
+                    elif is_group and getattr(event, "is_at_or_wake_command", False) and not any(
                         (isinstance(c, At) and str(c.qq) == str(event.get_self_id()))
                         or (
                             isinstance(c, Reply)

@@ -252,6 +252,7 @@ if not hasattr(sys.modules.get("astrbot.api.message_components"), "Plain"):
     _stub("astrbot.api.message_components", Plain=Plain)  # 别的测试已经放了空壳就沿用
 sys.modules["rhythm"] = rhythm
 bot_guard = _load("bot_guard", os.path.join(PLUGIN, "bot_guard.py"))
+wake_guard = _load("wake_guard", os.path.join(PLUGIN, "wake_guard.py"))
 main = _load("chat_rhythm_main", os.path.join(PLUGIN, "main.py"))
 
 
