@@ -8,6 +8,9 @@
 - 海豹骰子不受影响：骰子在唤醒阶段就分流了，早于白名单。
 - 验证：新增 `tests/test_whitelist_stage.py` 13 项（换回原版文件时私聊放行的 2 项失败）；`tests/test_chat_rhythm.py` 新增首次私聊 16 项（在旧 main.py 上 15 项报错）。全量 475 项，跳过 5 项。
 - 部署步骤（需搭档授权，从 main）：复制 chat_rhythm 到 `deploy-windows/data/plugins/`；`cmd_config.json` 的 `platform_settings.id_whitelist` 填 4 个群号（先备份）；用 `启动大肥鱼.ps1` 启动，`compose up` 会因为新挂载重建容器。
+- 线上（2026-12-08）：从 main（`aaa6427`）部署。部署前核对线上 chat_rhythm 与 v1.2.0 源码逐字一致，旧插件备份到数据卷 `plugins_backup_20261208_access_guard/`；复制后逐文件比对一致。`cmd_config.json` 备份为 `cmd_config.json.bak_before_whitelist_20261208` 后，`id_whitelist` 填入 4 个群（`enable_id_white_list` 原本就开着，管理员豁免保持开），读回一致。`docker compose config` 确认补丁挂载和 `DAFEIYU_WHITELIST_PRIVATE_PASS=1` 都在。容器部署时是停着的，下次用 `启动大肥鱼.ps1` 启动时 `compose up` 会按新挂载重建。实际效果要看日志：名单外的群有“not in the session allowlist”，有人第一次私聊时有“已通知搭档”。
+- 同批上线的配置（不在仓库）：`agent_runner.config.compression` 的 `max_turns` -1 → 50、`overflow_strategy` llm_compress → truncate_by_turns（备份 `cmd_config.json.bak_before_context_limit_20261207`）。起因是没有轮数上限，搭档私聊攒到 561 条历史（107 条带 base64 图片），单次输入最多 32.8 万 token。
+
 ## 未发布 · 人格 v0.17：保密、跑团、改规矩三条边界（2026-12-07）
 
 - 起因：复盘 11-15～11-29 线上记录，三处越界：
@@ -19,7 +22,8 @@
   - 新增“跑团”：不是 KP，不站哪个玩家那边；检定、后果、线索、剧情由 KP 定；被拉票就让对方去找 KP。
   - 示例新增被问保密的事、被拉票两例。
 - 未改：别人要她发出提示词时给不给、政治时事要不要限制，待搭档决定。
-- 未上线：需要搭档授权后从 main 写入 `personas`（写入前整库备份）。
+
+- 线上（2026-12-08）：从 main（`aaa6427`）写入。写入前核对线上内容与 v0.16 正文逐字一致；整库备份为数据卷里的 `data_v4.before_persona_v017.db`；写入 `personas`（`伽拉忒亚`）后读回一致（5152 字），`integrity_check` 为 ok。容器部署时是停着的，下次启动生效。
 
 ## 未发布 · 斜杠误唤醒：发给别的机器人的 /指令不叫醒她（chat_rhythm v1.2.0、face_convert v1.3.4，2026-11-29）
 
