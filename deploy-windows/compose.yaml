@@ -56,8 +56,11 @@ services:
       - ../deploy/patches/waking_check_stage.py:/AstrBot/astrbot/core/pipeline/waking_check/stage.py:ro
       # 限流只数真正的消息：“正在输入”等通知事件不计数、不排队
       - ../deploy/patches/rate_limit_stage.py:/AstrBot/astrbot/core/pipeline/rate_limit_check/stage.py:ro
+      # 白名单只管群：id_whitelist 里填群号，私聊不受限制（由下面的环境变量打开）
+      - ../deploy/patches/whitelist_check_stage.py:/AstrBot/astrbot/core/pipeline/whitelist_check/stage.py:ro
     environment:
       - TZ=${TZ:-Asia/Shanghai}
+      - DAFEIYU_WHITELIST_PRIVATE_PASS=${DAFEIYU_WHITELIST_PRIVATE_PASS:-1}
 
   napcat:
     # NapCat 已于 2026-11-12 删库停更，Docker Hub 镜像下架。本镜像来自备份

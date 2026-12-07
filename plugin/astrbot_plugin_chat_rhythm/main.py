@@ -14,8 +14,12 @@
 
 斜杠误唤醒（wake_guard.py）：群里发给别的机器人的 /指令（没命中她的指令、没叫她）只撤掉唤醒标记，
 不交给模型；消息本身不拦。
+
+首次私聊通知（dm_notice.py）：白名单只管群、私聊放行之后，有人第一次私聊她时，先在搭档私聊里
+说一声再照常回；群临时会话（不是好友）直接不理。通知没发出去就不记，下次再试。
 """
 import asyncio
+import os
 import random
 import time
 
@@ -27,19 +31,22 @@ try:
     from . import rhythm as R
     from . import bot_guard as BG
     from . import wake_guard as WG
+    from . import dm_notice as DN
 except ImportError:  # 测试里按文件加载
     import rhythm as R
     import bot_guard as BG
     import wake_guard as WG
+    import dm_notice as DN
 
 SELF_NAMES = ("大肥鱼", "伽拉忒亚", "Galatea", "galatea")
+PLUGIN_NAME = "astrbot_plugin_chat_rhythm"
 
 
 @register(
     "astrbot_plugin_chat_rhythm",
     "dafeiyu-tools",
     "私聊连发合并、纯表情包按概率不回、群聊机器人冷却，让回复节奏更像真人",
-    "1.2.0",
+    "1.3.0",
 )
 class ChatRhythmPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -49,6 +56,11 @@ class ChatRhythmPlugin(Star):
         self.guard = BG.BotGuard(BG.GuardSettings.from_config(config))
         cfg = config if hasattr(config, "get") else {}
         self.wake_guard_enable = bool(cfg.get("wake_guard_enable", True))
+        self.dm_notify_enable = bool(cfg.get("dm_notify_enable", True))
+        self.block_temp_session = bool(cfg.get("block_temp_session", True))
+        self._dm_store = None  # 第一次用到时再读文件
+        self._dm_inflight: set[str] = set()
+        self._now = time.time
         self._clock = time.monotonic
         self._sleep = asyncio.sleep
         self._random = random.random
@@ -118,6 +130,91 @@ class ChatRhythmPlugin(Star):
             logger.info(f"[chat_rhythm] 带上没回的表情包说明：{note}")
             if hasattr(event.message_obj, "message_str"):
                 event.message_obj.message_str = event.message_str
+
+    # ---------------------------------------------------------------- 首次私聊通知
+    # 优先级 2：在 face_convert（0）和私聊合并（-10）之前，先通知搭档，她再回。
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE, priority=2)
+    async def on_private_message(self, event: AstrMessageEvent):
+        try:
+            await self._first_dm(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[chat_rhythm] 首次私聊通知出错，放行原消息：{type(e).__name__}: {e}")
+
+    async def _first_dm(self, event) -> None:
+        raw = getattr(event.message_obj, "raw_message", None)
+        if not DN.is_message(raw) or raw.get("reach_out_thought"):
+            return  # 输入状态等通知、她自己的念头都不算有人来私聊
+        uid = str(event.get_sender_id() or "")
+        if not uid or uid == str(event.get_self_id()):
+            return
+        admins = self._admins()
+        if uid in admins:
+            return
+        if self.block_temp_session and DN.is_temp_session(raw):
+            event.stop_event()
+            logger.info(f"[chat_rhythm] {uid} 是群临时会话，不是好友，不回")
+            return
+        if not self.dm_notify_enable:
+            return
+        store = self._dm_seen()
+        if store.has(uid) or uid in self._dm_inflight:
+            return
+        partners = DN.partner_ids(sorted(admins))
+        if not partners:
+            logger.warning("[chat_rhythm] admins_id 里没有 QQ 号，首次私聊没法通知搭档")
+            return
+        self._dm_inflight.add(uid)
+        try:
+            text = DN.notice_text(event.get_sender_name(), uid)
+            platform = str(event.unified_msg_origin).split(":", 1)[0]
+            sent = False
+            for p in partners:
+                sent = await self._send_private(platform, p, text) or sent
+            if sent:
+                store.add(uid, self._now())
+                logger.info(f"[chat_rhythm] {uid} 第一次私聊，已通知搭档")
+            else:
+                logger.warning(f"[chat_rhythm] {uid} 第一次私聊，通知搭档没发出去，下次再试")
+        finally:
+            self._dm_inflight.discard(uid)
+
+    async def _send_private(self, platform: str, uid: str, text: str) -> bool:
+        try:
+            from astrbot.api.event import MessageChain
+
+            ok = await self.context.send_message(
+                f"{platform}:FriendMessage:{uid}", MessageChain().message(text)
+            )
+            return ok is not False
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(f"[chat_rhythm] 私聊 {uid} 发送失败：{type(e).__name__}: {e}")
+            return False
+
+    def _dm_seen(self):
+        if self._dm_store is None:
+            self._dm_store = DN.SeenStore(os.path.join(self._data_dir(), DN.FILE_NAME))
+        return self._dm_store
+
+    @staticmethod
+    def _data_dir() -> str:
+        try:
+            from astrbot.api.star import StarTools
+
+            return str(StarTools.get_data_dir(PLUGIN_NAME))
+        except Exception:
+            try:
+                from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+                base = get_astrbot_data_path()
+            except Exception:
+                base = os.path.join(os.getcwd(), "data")
+            d = os.path.join(base, "plugin_data", PLUGIN_NAME)
+            os.makedirs(d, exist_ok=True)
+            return d
 
     # ---------------------------------------------------------------- 群聊机器人冷却
     # 优先级 1：在 face_convert（0）和 group_chat_plus（-1）之前，拦下的消息不会触发回复。
