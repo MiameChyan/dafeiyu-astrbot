@@ -1,5 +1,14 @@
 # 📜 更新日志
 
+## 未发布 · 白名单只管群 + 首次私聊通知搭档（chat_rhythm v1.3.0、白名单补丁，2026-12-07）
+
+- 起因：复盘 11-15～11-29 线上数据。AstrBot 的 `enable_id_white_list` 开着、名单却是空的，等于谁都放行：她被拉进的任何群里 @她、叫“大肥鱼”、发 `/` 开头的消息都能叫醒她，LivingMemory 也会把这些群记进全局记忆；陌生人私聊她也回。搭档的决定：白名单放 4 个群；私聊照常（好友都是搭档同意才加上的），但有人第一次私聊时要先告诉搭档。
+- 核心补丁 `deploy/patches/whitelist_check_stage.py`（v4.29.0 原文件加两处）：环境变量 `DAFEIYU_WHITELIST_PRIVATE_PASS` 打开时，私聊不受白名单限制。原版名单一旦不为空就会挡掉名单外所有私聊。AstrBot 加载配置时会删掉它不认识的键，所以开关走环境变量；compose 默认打开并挂载补丁。白名单为空时行为与原版相同。LivingMemory 的被动群捕获自己会按 AstrBot 白名单过滤群，名单外的群不会被记住。
+- chat_rhythm v1.3.0 新增 `dm_notice.py`：私聊优先级 2 的处理器（在 face_convert 和私聊合并之前）。有人第一次私聊时，先给 `admins_id` 里的 QQ 号发“X（号码）第一次来私聊我了”，再照常回；同一个人以后不再通知。记录在插件数据目录 `dm_seen.json`，通知没发出去就不记、下次再试；文件坏了移到 `.corrupt-<时间>` 后从空记录开始。搭档本人、她自己、念头消息、输入状态通知都不算。群临时会话（OpenQQ 的 `sub_type` 为 `group`，不是好友）直接不理（`block_temp_session`，默认开）。开关 `dm_notify_enable`（默认开）。
+- 海豹骰子不受影响：骰子在唤醒阶段就分流了，早于白名单。
+- 验证：新增 `tests/test_whitelist_stage.py` 13 项（换回原版文件时私聊放行的 2 项失败）；`tests/test_chat_rhythm.py` 新增首次私聊 16 项（在旧 main.py 上 15 项报错）。全量 475 项，跳过 5 项。
+- 部署步骤（需搭档授权，从 main）：复制 chat_rhythm 到 `deploy-windows/data/plugins/`；`cmd_config.json` 的 `platform_settings.id_whitelist` 填 4 个群号（先备份）；用 `启动大肥鱼.ps1` 启动，`compose up` 会因为新挂载重建容器。
+
 ## 未发布 · 斜杠误唤醒：发给别的机器人的 /指令不叫醒她（chat_rhythm v1.2.0、face_convert v1.3.4，2026-11-29）
 
 - 起因：AstrBot 唤醒前缀含“/”（搭档要用 /授权、/心跳、/lmem、/sid）。11-29 群友发给幽幽子的 `/今日运势` 叫醒了她，没命中她的指令就整句交给模型，她调用骰子替人投了 jrrp，群友说“这机器人这么玩”“魔了”。另外点幽幽子按钮发出的空消息（`openqq_element` 解析不了）被 face_convert 标成“（喊了你一声）”，她以为一直有人叫她。
