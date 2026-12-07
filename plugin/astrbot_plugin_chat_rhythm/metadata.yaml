@@ -1,7 +1,7 @@
 name: astrbot_plugin_chat_rhythm
 display_name: 大肥鱼的聊天节奏
-desc: 私聊连发合并（等对方说完、不在打字再一次回复）；纯表情包按概率不回；群里别的机器人一直找她时冷却，不对聊刷屏；发给别的机器人的斜杠指令不叫醒她
-version: v1.2.0
+desc: 私聊连发合并（等对方说完、不在打字再一次回复）；纯表情包按概率不回；群里别的机器人一直找她时冷却，不对聊刷屏；发给别的机器人的斜杠指令不叫醒她；有人第一次私聊时先告诉搭档，群临时会话不理
+version: v1.3.0
 author: dafeiyu-tools
 support_platforms:
   - aiocqhttp

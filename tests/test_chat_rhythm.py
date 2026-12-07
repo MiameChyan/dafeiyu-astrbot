@@ -215,6 +215,7 @@ class _Filter:
     class EventMessageType:
         ALL = "all"
         GROUP_MESSAGE = "group"
+        PRIVATE_MESSAGE = "private"
 
     @staticmethod
     def event_message_type(*a, **k):
@@ -228,6 +229,15 @@ class _Filter:
 class Plain:
     def __init__(self, text):
         self.text = text
+
+
+class MessageChain:
+    def __init__(self):
+        self.text = ""
+
+    def message(self, text):
+        self.text += text
+        return self
 
 
 class _Logger:
@@ -244,7 +254,7 @@ LOG = _Logger()
 for pkg in ("astrbot", "astrbot.api"):
     _stub(pkg)
 _stub("astrbot.api", logger=LOG)
-_stub("astrbot.api.event", AstrMessageEvent=object, filter=_Filter)
+_stub("astrbot.api.event", AstrMessageEvent=object, filter=_Filter, MessageChain=MessageChain)
 _stub("astrbot.api.star", Context=object, Star=_Star, register=lambda *a, **k: (lambda c: c))
 sys.modules["astrbot.api"].event = sys.modules["astrbot.api.event"]
 sys.modules["astrbot.api"].star = sys.modules["astrbot.api.star"]
@@ -253,6 +263,7 @@ if not hasattr(sys.modules.get("astrbot.api.message_components"), "Plain"):
 sys.modules["rhythm"] = rhythm
 bot_guard = _load("bot_guard", os.path.join(PLUGIN, "bot_guard.py"))
 wake_guard = _load("wake_guard", os.path.join(PLUGIN, "wake_guard.py"))
+dm_notice = _load("dm_notice", os.path.join(PLUGIN, "dm_notice.py"))
 main = _load("chat_rhythm_main", os.path.join(PLUGIN, "main.py"))
 
 
@@ -557,6 +568,192 @@ class HandlerTests(unittest.TestCase):
         ev = self.run_async(go())
         self.assertFalse(ev.is_stopped())
         self.assertIsNone(self.plugin.state.take(ev.unified_msg_origin))
+
+
+# ---------------------------------------------------------------- 首次私聊通知
+PARTNER = "20002"
+
+
+class DmContext:
+    def __init__(self, admins=("astrbot", PARTNER)):
+        self.admins = list(admins)
+        self.sent = []
+        self.result = True
+        self.gate = None  # asyncio.Event：设了就等它，用来测并发
+
+    def get_config(self):
+        return {"admins_id": self.admins}
+
+    async def send_message(self, umo, chain):
+        if self.gate is not None:
+            await self.gate.wait()
+        if isinstance(self.result, Exception):
+            raise self.result
+        if self.result is not False:  # 只记真正发出去的
+            self.sent.append((umo, chain.text))
+        return self.result
+
+
+class DmEv:
+    def __init__(self, uid="10001", name="小明", raw=None, umo=None):
+        self.uid = uid
+        self.name = name
+        self.unified_msg_origin = umo or f"default:FriendMessage:{uid}"
+        r = raw if raw is not None else {"post_type": "message", "message_type": "private",
+                                         "sub_type": "other", "message": []}
+        self.message_obj = Obj(r, [])
+        self._stopped = False
+
+    def get_sender_id(self):
+        return self.uid
+
+    def get_self_id(self):
+        return "30003"
+
+    def get_sender_name(self):
+        return self.name
+
+    def stop_event(self):
+        self._stopped = True
+
+    def is_stopped(self):
+        return self._stopped
+
+
+class FirstDmTests(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "dm_seen.json")
+        # 插件发送时才导入 MessageChain；全量跑时别的测试可能换掉了这个空壳模块
+        _stub("astrbot.api.event", MessageChain=MessageChain)
+        self.ctx = DmContext()
+        self.plugin = self.make()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def make(self, config=None):
+        p = main.ChatRhythmPlugin(self.ctx, config or {})
+        p._dm_store = dm_notice.SeenStore(self.path)
+        p._now = lambda: 1000.0
+        return p
+
+    def send(self, ev, plugin=None):
+        asyncio.run((plugin or self.plugin).on_private_message(ev))
+        return ev
+
+    def test_first_dm_tells_partner_then_lets_the_message_through(self):
+        ev = self.send(DmEv("10001", "小明"))
+        self.assertFalse(ev.is_stopped())
+        self.assertEqual(self.ctx.sent, [(f"default:FriendMessage:{PARTNER}", "小明（10001）第一次来私聊我了")])
+
+    def test_same_person_is_announced_only_once(self):
+        self.send(DmEv("10001"))
+        self.send(DmEv("10001"))
+        self.assertEqual(len(self.ctx.sent), 1)
+
+    def test_each_new_person_is_announced(self):
+        self.send(DmEv("10001"))
+        self.send(DmEv("10002", "小红"))
+        self.assertEqual([t for _, t in self.ctx.sent],
+                         ["小明（10001）第一次来私聊我了", "小红（10002）第一次来私聊我了"])
+
+    def test_record_survives_restart(self):
+        self.send(DmEv("10001"))
+        with open(self.path, encoding="utf-8") as f:
+            self.assertIn("10001", f.read())
+        again = self.make()
+        self.send(DmEv("10001"), again)
+        self.assertEqual(len(self.ctx.sent), 1, "重启后不该再通知同一个人")
+
+    def test_partner_and_self_are_never_announced(self):
+        self.send(DmEv(PARTNER))
+        self.send(DmEv("30003"))
+        self.assertEqual(self.ctx.sent, [])
+
+    def test_thoughts_and_typing_notices_are_not_new_chats(self):
+        thought = {"post_type": "message", "message_type": "private", "reach_out_thought": True}
+        typing = {"post_type": "notice", "notice_type": "notify", "sub_type": "input_status"}
+        self.send(DmEv("10001", raw=thought))
+        self.send(DmEv("10001", raw=typing))
+        self.send(DmEv("10001", raw="not a dict"))
+        self.assertEqual(self.ctx.sent, [])
+        self.assertFalse(self.plugin._dm_seen().has("10001"))
+
+    def test_temp_session_is_dropped_and_not_announced(self):
+        raw = {"post_type": "message", "message_type": "private", "sub_type": "group"}
+        ev = self.send(DmEv("10001", raw=raw))
+        self.assertTrue(ev.is_stopped())
+        self.assertEqual(self.ctx.sent, [])
+
+    def test_temp_session_goes_through_normal_flow_when_blocking_is_off(self):
+        plugin = self.make({"block_temp_session": False})
+        raw = {"post_type": "message", "message_type": "private", "sub_type": "group"}
+        ev = self.send(DmEv("10001", raw=raw), plugin)
+        self.assertFalse(ev.is_stopped())
+        self.assertEqual(len(self.ctx.sent), 1)
+
+    def test_failed_notice_is_retried_next_time(self):
+        self.ctx.result = False
+        ev = self.send(DmEv("10001"))
+        self.assertFalse(ev.is_stopped(), "通知失败也照常回对方")
+        self.assertFalse(self.plugin._dm_seen().has("10001"))
+        self.ctx.result = RuntimeError("adapter closed")
+        self.send(DmEv("10001"))
+        self.assertFalse(self.plugin._dm_seen().has("10001"))
+        self.ctx.result = True
+        self.send(DmEv("10001"))
+        self.assertTrue(self.plugin._dm_seen().has("10001"))
+        self.assertEqual(len(self.ctx.sent), 1)
+
+    def test_quick_second_message_does_not_double_announce(self):
+        async def go():
+            self.ctx.gate = asyncio.Event()
+            first = asyncio.ensure_future(self.plugin.on_private_message(DmEv("10001")))
+            await asyncio.sleep(0)
+            second = DmEv("10001")
+            await self.plugin.on_private_message(second)  # 第一条的通知还在路上
+            self.ctx.gate.set()
+            await first
+            return second
+        second = asyncio.run(go())
+        self.assertFalse(second.is_stopped())
+        self.assertEqual(len(self.ctx.sent), 1)
+
+    def test_no_numeric_partner_means_no_notice_and_no_record(self):
+        self.ctx.admins = ["astrbot"]
+        ev = self.send(DmEv("10001"))
+        self.assertFalse(ev.is_stopped())
+        self.assertEqual(self.ctx.sent, [])
+        self.assertFalse(self.plugin._dm_seen().has("10001"))
+
+    def test_switch_off_sends_nothing(self):
+        plugin = self.make({"dm_notify_enable": False})
+        self.send(DmEv("10001"), plugin)
+        self.assertEqual(self.ctx.sent, [])
+
+    def test_name_falls_back_to_number(self):
+        self.send(DmEv("10001", name=""))
+        self.assertEqual(self.ctx.sent[0][1], "10001第一次来私聊我了")
+
+    def test_corrupt_record_file_is_set_aside(self):
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("{坏了")
+        plugin = self.make()
+        self.send(DmEv("10001"), plugin)
+        self.assertEqual(len(self.ctx.sent), 1, "记录坏了宁可多通知一次")
+        self.assertTrue(any(n.startswith("dm_seen.json.corrupt-") for n in os.listdir(self.tmp)))
+
+    def test_unexpected_error_never_blocks_the_message(self):
+        ev = DmEv("10001")
+        ev.get_sender_id = lambda: (_ for _ in ()).throw(RuntimeError("x"))
+        self.send(ev)
+        self.assertFalse(ev.is_stopped())
+
+    def test_partner_ids_skip_non_numbers_and_duplicates(self):
+        self.assertEqual(dm_notice.partner_ids(["astrbot", " 20002 ", "20002", "", None]), ["20002"])
 
 
 class WiringTests(unittest.TestCase):
