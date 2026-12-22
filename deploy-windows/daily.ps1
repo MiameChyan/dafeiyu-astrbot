@@ -20,6 +20,7 @@ $pidFile = Join-Path $kit 'logs\watchdog.pid'
 $watchdogPath = Join-Path $kit 'watchdog.py'
 $dataVolume = 'dafeiyu-astrbot-data'
 $astrImage = 'dafeiyu-astrbot:windows'
+$backupKeep = 7
 $openQQStart = '(?i)main\.mjs"?\s+start\b'
 $openQQFailed = @{
     'failed'     = 'OpenQQ 启动失败'
@@ -176,6 +177,49 @@ function AssertDataVolume {
     if ($probe.Code -ne 0) {
         throw "数据卷 $dataVolume 里没有 data_v4.db，为免起一个空白的大肥鱼，已停止。请先运行 deploy-windows\migrate-data-volume.ps1。"
     }
+}
+
+function BackupDataVolume {
+    # 只在 AstrBot 正常退出后调用。备份放在 Docker 之外：清理 Docker 数据（Purge data）会连数据卷一起删。
+    # 先查卷：docker run 挂载不存在的卷时会顺手新建一个空卷。
+    if ((DockerResult @('inspect', '--type=volume', $dataVolume)).Code -ne 0) {
+        Write-Warning "数据卷 $dataVolume 不存在，这次没有备份。"
+        return
+    }
+    $dir = EnvValue 'BACKUP_DIR'
+    if (-not $dir) { $dir = Join-Path $kit 'backups' }
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $dir = (Resolve-Path -LiteralPath $dir).ProviderPath
+    $name = 'dafeiyu-data-' + (Get-Date -Format 'yyyyMMdd') + '.tgz'
+    $temp = "$name.partial"
+    $mounts = @('--mount', "type=volume,source=$dataVolume,target=/d,readonly", '--mount', "type=bind,source=$dir,target=/out")
+    # 插件和插件配置在宿主机上、不进 git（含本地补丁），一起带上。
+    $hostDirs = @()
+    foreach ($item in @('config', 'plugins')) {
+        $source = Join-Path $kit "data\$item"
+        if (Test-Path -LiteralPath $source) {
+            $mounts += @('--mount', "type=bind,source=$source,target=/h/host-$item,readonly")
+            $hostDirs += "host-$item"
+        }
+    }
+    $extra = if ($hostDirs.Count) { ' -C /h ' + ($hostDirs -join ' ') } else { '' }
+    # 动漫资料包约 1.4 GB、可重新下载，不备份。打包后完整读一遍，并确认主库在里面。
+    $script = 'tar -czf /out/$1 --exclude=./plugin_data/astrbot_plugin_animerag -C /d .' + $extra +
+        ' && gzip -t /out/$1 && tar -tzf /out/$1 | grep -x ./data_v4.db > /dev/null'
+    Say "备份聊天数据到 $dir"
+    $result = DockerResult (@('run', '--rm', '--network', 'none') + $mounts +
+        @('--entrypoint', 'sh', $astrImage, '-c', $script, 'backup', $temp))
+    $tempPath = Join-Path $dir $temp
+    if ($result.Code -ne 0 -or -not (Test-Path -LiteralPath $tempPath) -or (Get-Item -LiteralPath $tempPath).Length -eq 0) {
+        Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        throw "大肥鱼已正常停止、数据还在，但备份没有成功；旧备份未动，保留 Docker 以便重试。$($result.Text)"
+    }
+    # 同一天只留最后一份；新备份通过检查后才替换和清理旧的。
+    Move-Item -LiteralPath $tempPath -Destination (Join-Path $dir $name) -Force
+    @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -match '^dafeiyu-data-\d{8}\.tgz$' } |
+        Sort-Object Name -Descending | Select-Object -Skip $backupKeep) |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+    Say "备份完成：$name（保留最近 $backupKeep 天的）"
 }
 
 function WaitPanel([string]$Id) {
@@ -348,6 +392,7 @@ function StopDaily {
     }
     if ($issues.Count -gt 0) { throw (($issues -join '；') + '。容器已停止，数据已保留；保留 Docker 以便检查。') }
     Say '大肥鱼已停止，聊天数据、配置、容器和镜像均保留'
+    BackupDataVolume
     $openQQ = $null
     try { $openQQ = OpenQQProcess } catch { $openQQ = $null }
     if ($openQQ) {

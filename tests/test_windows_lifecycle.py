@@ -71,6 +71,18 @@ function docker {
         if ($cfg.noVolume) { $global:LASTEXITCODE = 1 }
         return
     }
+    if ($a[0] -eq 'inspect' -and $a -contains '--type=volume') {
+        if ($cfg.noVolume) { $global:LASTEXITCODE = 1 }
+        return
+    }
+    if ($a[0] -eq 'run' -and $joined -like '*target=/out*') {
+        # 备份：在绑定到 /out 的宿主目录里留下脚本指定的临时文件
+        $bind = @($a | Where-Object { $_ -like 'type=bind,*target=/out' })[0]
+        $out = $bind -replace '^type=bind,source=', '' -replace ',target=/out$', ''
+        if (-not $cfg.backupNoFile) { [IO.File]::WriteAllText((Join-Path $out $a[-1]), 'new') }
+        if ($cfg.backupFail) { $global:LASTEXITCODE = 2; 'No space left on device' }
+        return
+    }
     if ($a[0] -eq 'run') {
         if ($cfg.emptyVolume) { $global:LASTEXITCODE = 1 }
         return
@@ -241,6 +253,16 @@ class WindowsLifecycleTests(unittest.TestCase):
                 shutil.copy2(ROOT / "deploy-windows" / name, kit / name)
             if not cfg.get("noOpenQQDir"):
                 (kit / ".env").write_text(f"TZ=Asia/Shanghai\nOPENQQ_DIR={openqq}\n", encoding="utf-8")
+            backups = kit / "backups"
+            for name in cfg.get("oldBackups", []):
+                backups.mkdir(exist_ok=True)
+                (backups / name).write_text("old", encoding="utf-8")
+            for name in cfg.get("hostDirs", []):
+                (kit / "data" / name).mkdir(parents=True)
+            if cfg.get("backupDir"):
+                with (kit / ".env").open("a", encoding="utf-8") as f:
+                    f.write(f"BACKUP_DIR={folder / cfg['backupDir']}\n")
+                backups = folder / cfg["backupDir"]
             if cfg["watchdog"] != "missing":
                 (kit / "logs").mkdir()
                 (kit / "logs" / "watchdog.pid").write_text("4242", encoding="utf-8")
@@ -259,6 +281,7 @@ class WindowsLifecycleTests(unittest.TestCase):
             result = subprocess.run([SHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
                                     capture_output=True, encoding="utf-8", errors="replace", env=env, timeout=30)
             events = [json.loads(line) for line in events_path.read_text(encoding="utf-8-sig").splitlines()] if events_path.exists() else []
+            self.backups = {f.name: f.read_text(encoding="utf-8") for f in backups.iterdir()} if backups.exists() else {}
             return result, events
 
     def commands(self, events):
@@ -361,6 +384,62 @@ class WindowsLifecycleTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 result, _ = self.run_case(**scenario)
                 self.assert_failed(result)
+
+    # ---------- 关闭时备份数据卷 ----------
+
+    def backup_runs(self, events):
+        return [c for c in self.commands(events) if c[0] == "run" and any("target=/out" in a for a in c)]
+
+    def test_stop_backs_up_volume_after_exit_and_before_docker_quits(self):
+        result, events = self.run_case(hostDirs=["config", "plugins"])
+        self.assert_ok(result)
+        commands = self.commands(events)
+        runs = self.backup_runs(events)
+        self.assertEqual(len(runs), 1)
+        at = commands.index(runs[0])
+        self.assertLess(next(i for i, c in enumerate(commands) if c[0] == "stop"), at)
+        self.assertLess(at, next(i for i, c in enumerate(commands) if c[:2] == ["desktop", "stop"]))
+        self.assertIn("type=volume,source=dafeiyu-astrbot-data,target=/d,readonly", runs[0])
+        for name in ("config", "plugins"):
+            self.assertTrue(any(a.endswith(f"target=/h/host-{name},readonly") for a in runs[0]))
+        self.assertEqual(len(self.backups), 1)
+        name, content = next(iter(self.backups.items()))
+        self.assertRegex(name, r"^dafeiyu-data-\d{8}\.tgz$")
+        self.assertEqual(content, "new")
+
+    def test_backup_keeps_newest_seven_and_never_touches_other_files(self):
+        old = [f"dafeiyu-data-202001{d:02d}.tgz" for d in range(1, 10)]
+        result, _ = self.run_case(oldBackups=old + ["手动备份.tgz", "dafeiyu-data-keep.tgz"])
+        self.assert_ok(result)
+        self.assertLessEqual({"手动备份.tgz", "dafeiyu-data-keep.tgz"}, set(self.backups))
+        dated = sorted(n for n in self.backups if n[13:21].isdigit())
+        self.assertEqual(len(dated), 7)
+        self.assertEqual(dated[:6], old[3:])
+
+    def test_failed_backup_keeps_old_ones_and_docker(self):
+        old = [f"dafeiyu-data-202001{d:02d}.tgz" for d in range(1, 10)]
+        for scenario in ({"backupFail": True}, {"backupNoFile": True}):
+            with self.subTest(scenario=scenario):
+                result, events = self.run_case(oldBackups=old, **scenario)
+                self.assert_failed(result)
+                self.assertIn("备份", result.stdout + result.stderr)
+                self.assertEqual(set(self.backups), set(old))
+                self.assertFalse(any(c[:2] == ["desktop", "stop"] for c in self.commands(events)))
+
+    def test_no_backup_after_forced_kill_or_without_volume(self):
+        result, events = self.run_case(killed=True)
+        self.assert_failed(result)
+        self.assertFalse(self.backup_runs(events))
+        # docker run 会顺手新建不存在的卷，所以没有卷时不能走到备份
+        result, events = self.run_case(noVolume=True)
+        self.assert_ok(result)
+        self.assertFalse(self.backup_runs(events))
+        self.assertIn("没有备份", result.stdout)
+
+    def test_backup_dir_can_be_changed_in_env(self):
+        result, _ = self.run_case(backupDir="别处 备份")
+        self.assert_ok(result)
+        self.assertEqual(len(self.backups), 1)
 
     # ---------- 启动：容器与数据卷 ----------
 
