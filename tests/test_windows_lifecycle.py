@@ -9,15 +9,24 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SHELL = shutil.which("powershell") or shutil.which("pwsh")
 ASTR = "a" * 64
 NAP = "b" * 64
+STARTUP = r"^dafeiyu-data-\d{8}-\d{6}-startup\.tgz$"
+
+
+def docker_time(epoch, offset=0):
+    """Docker 的时间格式：9 位小数；offset 为时区小时数。"""
+    base = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(epoch + offset * 3600))
+    return base + ".123456789" + (f"+{offset:02d}:00" if offset else "Z")
 
 HARNESS = r'''
 $ErrorActionPreference = 'Stop'
@@ -80,6 +89,7 @@ function docker {
         $bind = @($a | Where-Object { $_ -like 'type=bind,*target=/out' })[0]
         $out = $bind -replace '^type=bind,source=', '' -replace ',target=/out$', ''
         if (-not $cfg.backupNoFile) { [IO.File]::WriteAllText((Join-Path $out $a[-1]), 'new') }
+        if ($cfg.startsDuringBackup) { $global:DFTestAstrRunning = $true }
         if ($cfg.backupFail) { $global:LASTEXITCODE = 2; 'No space left on device' }
         return
     }
@@ -111,9 +121,12 @@ function docker {
         $isAstr = $a[-1] -eq ('a' * 64)
         $running = if ($isAstr) { $global:DFTestAstrRunning } else { $global:DFTestNapRunning }
         $exitCode = if ($global:DFTestStoppedAstr -and $isAstr -and $cfg.killed) { 137 } else { 0 }
-        @{Running=$running; Paused=[bool]$cfg.paused; Restarting=$false;
+        $state = @{Running=$running; Paused=[bool]$cfg.paused; Restarting=$false;
           Status=$(if ($running) {'running'} else {'exited'});
-          ExitCode=$exitCode; OOMKilled=$false} | ConvertTo-Json -Compress
+          ExitCode=$exitCode; OOMKilled=$false}
+        if ($cfg.startedAt) { $state.StartedAt = $cfg.startedAt }
+        if ($cfg.finishedAt) { $state.FinishedAt = $cfg.finishedAt }
+        $state | ConvertTo-Json -Compress
         return
     }
     if ($a[0] -eq 'port') { '127.0.0.1:16185'; return }
@@ -257,6 +270,8 @@ class WindowsLifecycleTests(unittest.TestCase):
             for name in cfg.get("oldBackups", []):
                 backups.mkdir(exist_ok=True)
                 (backups / name).write_text("old", encoding="utf-8")
+                if name in cfg.get("backupTimes", {}):
+                    os.utime(backups / name, (cfg["backupTimes"][name],) * 2)
             for name in cfg.get("hostDirs", []):
                 (kit / "data" / name).mkdir(parents=True)
             if cfg.get("backupDir"):
@@ -440,6 +455,118 @@ class WindowsLifecycleTests(unittest.TestCase):
         result, _ = self.run_case(backupDir="别处 备份")
         self.assert_ok(result)
         self.assertEqual(len(self.backups), 1)
+
+    # ---------- 启动前补备份 ----------
+
+    def startup_case(self, finished_ago=3600, backup_ago=None, name="dafeiyu-data-20200101.tgz", **overrides):
+        """容器已退出；finished_ago / backup_ago 是距现在的秒数。"""
+        now = time.time()
+        cfg = dict(running=False, startedAt=docker_time(now - finished_ago - 3600),
+                   finishedAt=docker_time(now - finished_ago))
+        if backup_ago is not None:
+            cfg.update(oldBackups=[name], backupTimes={name: now - backup_ago})
+        cfg.update(overrides)
+        return self.run_case("Start", **cfg)
+
+    def startup_backups(self):
+        return [n for n in self.backups if re.match(STARTUP, n)]
+
+    def assert_started(self, result, events):
+        self.assert_ok(result)
+        self.assertTrue(any(c[0] == "compose" and "up" in c for c in self.commands(events)))
+
+    def test_start_backs_up_unsaved_data_before_astrbot_comes_up(self):
+        result, events = self.startup_case(finished_ago=3600, backup_ago=7200, hostDirs=["config"])
+        self.assert_started(result, events)
+        commands, runs = self.commands(events), self.backup_runs(events)
+        self.assertEqual(len(runs), 1)
+        up = next(i for i, c in enumerate(commands) if c[0] == "compose" and "up" in c)
+        self.assertLess(next(i for i, c in enumerate(commands) if "/d/data_v4.db" in c), commands.index(runs[0]))
+        self.assertLess(commands.index(runs[0]), up)
+        self.assertIn("type=volume,source=dafeiyu-astrbot-data,target=/d,readonly", runs[0])
+        self.assertTrue(any(a.endswith("target=/h/host-config,readonly") for a in runs[0]))
+        self.assertEqual(len(self.startup_backups()), 1)
+        self.assertEqual(self.backups[self.startup_backups()[0]], "new")
+        self.assertEqual(len(self.backups), 2)  # 旧的一份 + 启动备份，没有残留临时文件
+
+    def test_start_skips_backup_when_nothing_changed_since_last_one(self):
+        cases = ({"name": "dafeiyu-data-20200101.tgz"}, {"name": "dafeiyu-data-20200101-120000-startup.tgz"},
+                 # 同一时刻的 +08:00 写法：按字面比会晚 8 小时
+                 {"finishedAt": docker_time(time.time() - 3600, 8)})
+        for scenario in cases:
+            with self.subTest(scenario=scenario):
+                result, events = self.startup_case(finished_ago=3600, backup_ago=3000, **scenario)
+                self.assert_started(result, events)
+                self.assertFalse(self.backup_runs(events))
+                self.assertIn("不重复备份", result.stdout)
+
+    def test_start_backs_up_when_unsure(self):
+        now = time.time()
+        zero = "0001-01-01T00:00:00Z"
+        manual = "dafeiyu-data-20261222-导入前.tgz"
+        cases = {
+            "容器不存在": dict(missing="astrbot", backup_ago=10),
+            "FinishedAt 零值": dict(finishedAt=zero, backup_ago=10),
+            "FinishedAt 缺失": dict(finishedAt=None, backup_ago=10),
+            "FinishedAt 无法解析": dict(finishedAt="???", backup_ago=10),
+            "退出时间早于启动时间": dict(startedAt=docker_time(now - 60), backup_ago=10),
+            "没有任何备份": dict(),
+            "只有手动文件": dict(backup_ago=10, name=manual),
+            "备份时间在未来": dict(backup_ago=-86400),
+        }
+        for label, scenario in cases.items():
+            with self.subTest(label):
+                result, events = self.startup_case(**scenario)
+                self.assert_started(result, events)
+                self.assertEqual(len(self.backup_runs(events)), 1)
+                self.assertEqual(len(self.startup_backups()), 1)
+
+    def test_start_never_backs_up_running_container(self):
+        result, events = self.startup_case(running=True, finished_ago=3600, backup_ago=7200)
+        self.assert_started(result, events)
+        self.assertFalse(self.backup_runs(events))
+        # Docker 开机自动拉起她时补不了备份，要让人知道
+        self.assertIn("没有备份", result.stdout + result.stderr)
+        result, events = self.startup_case(running=True, finished_ago=3600, backup_ago=3000)
+        self.assert_started(result, events)
+        self.assertFalse(self.backup_runs(events))
+        self.assertNotIn("没有备份", result.stdout + result.stderr)
+
+    def test_startup_backup_is_dropped_if_astrbot_starts_meanwhile(self):
+        result, events = self.startup_case(startsDuringBackup=True, backup_ago=7200)
+        self.assert_started(result, events)
+        self.assertEqual(len(self.backup_runs(events)), 1)
+        self.assertEqual(set(self.backups), {"dafeiyu-data-20200101.tgz"})
+
+    def test_startup_backup_never_replaces_todays_and_has_its_own_retention(self):
+        # 前后两天都放上，跨零点也成立
+        days = [time.strftime("%Y%m%d", time.localtime(time.time() + d * 86400)) for d in (-1, 0, 1)]
+        daily = [f"dafeiyu-data-202001{d:02d}.tgz" for d in range(1, 7)] + [f"dafeiyu-data-{d}.tgz" for d in days]
+        startup = [f"dafeiyu-data-202001{d:02d}-120000-startup.tgz" for d in range(1, 6)]
+        manual = ["dafeiyu-data-20261222-导入前.tgz", "dafeiyu-data-20200101-startup.tgz", "手动.tgz"]
+        files = daily + startup + manual
+        old = time.time() - 86400
+        result, events = self.startup_case(oldBackups=files, backupTimes={n: old for n in files})
+        self.assert_started(result, events)
+        for name in daily + manual:
+            self.assertEqual(self.backups.get(name), "old", name)
+        kept = sorted(self.startup_backups())
+        self.assertEqual(len(kept), 3)
+        self.assertEqual(kept[:2], startup[-2:])
+        self.assertEqual(self.backups[kept[2]], "new")
+        # 关闭时只清理按天的那一组
+        result, _ = self.run_case(oldBackups=files)
+        self.assert_ok(result)
+        self.assertLessEqual(set(startup + manual), set(self.backups))
+        self.assertEqual(len([n for n in self.backups if re.match(r"^dafeiyu-data-\d{8}\.tgz$", n)]), 7)
+
+    def test_failed_startup_backup_warns_but_still_starts(self):
+        for scenario in ({"backupFail": True}, {"backupNoFile": True}):
+            with self.subTest(scenario=scenario):
+                result, events = self.startup_case(backup_ago=7200, **scenario)
+                self.assert_started(result, events)
+                self.assertIn("启动前的备份没有成功", result.stdout + result.stderr)
+                self.assertEqual(self.backups, {"dafeiyu-data-20200101.tgz": "old"})
 
     # ---------- 启动：容器与数据卷 ----------
 

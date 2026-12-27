@@ -5,6 +5,12 @@
 - 起因：2026-12-16 清理 Docker 数据时，数据卷 `dafeiyu-astrbot-data` 和镜像一起被删，聊天记录、长期记忆、知识库、主配置和跑团库都没了。此前的数据库备份大多放在同一个卷里，没有 Docker 之外的副本。
 - `daily.ps1` 关闭流程：AstrBot 正常退出后、退出 Docker 前，把数据卷和宿主机的 `data/config`、`data/plugins` 打包到 `deploy-windows/backups/`（`.env` 的 `BACKUP_DIR` 可改），校验通过才替换和清理，保留最近 7 个有备份的日子。动漫资料包可重新下载，不备份。
 - 备份失败会报错，旧备份不动、保留 Docker；AstrBot 被强杀或数据卷不存在时不备份。
+- 启动前补备份（2026-12-27）：没走安全关闭（直接关机、Docker 崩溃）就没有备份，所以 `daily.ps1` 启动时在 `compose up` 之前检查一次，AstrBot 没在运行、上次停止后又没备份过，就补一份。
+  - 判断：最近一份自动备份的修改时间晚于容器的 `State.FinishedAt`（都按 UTC 比）就跳过。容器不存在、`FinishedAt` 是零值或缺失、早于 `StartedAt`、没有备份、备份时间在未来，都当作没备份过。
+  - 文件名是 `dafeiyu-data-日期-时分秒-startup.tgz`，不覆盖当天已有的备份；单独保留最近 3 份，不占关闭备份的 7 天。两种清理都只认各自的完整文件名，手动放的文件不动。
+  - 容器在运行时绝不打包；打包期间她被别处启动，这份就丢弃。补备份失败只警告，照常启动。卷内的 `-wal`/`-shm` 原样打包，不改库文件。
+  - 已知缺口：compose 是 `restart: unless-stopped`，异常退出后 Docker 一启动就可能先把她拉起来，这时补不了，脚本只在能确认没备份时提醒。
+  - 验证：`tests/test_windows_lifecycle.py` 新增 7 项（在旧 `daily.ps1` 上全部失败），Docker 是模拟的，没有在真实数据卷上跑过启动备份。
 - 恢复步骤见 `deploy-windows/日常启停.md`。真实数据卷上的备份和恢复要等重建后验证。
 
 ## 未发布 · 白名单只管群 + 首次私聊通知搭档（chat_rhythm v1.3.0、白名单补丁，2026-12-07）
