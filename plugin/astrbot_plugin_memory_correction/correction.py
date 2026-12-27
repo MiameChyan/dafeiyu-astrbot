@@ -26,6 +26,19 @@ class CorrectionError(Exception):
 
 
 @dataclass(frozen=True)
+class Memory:
+    record: dict
+    metadata: dict  # 拆成事实的记忆，key_facts 只含仍有效的
+    has_atoms: bool
+    expired: int  # 已过期或被遗忘的事实数
+
+    @property
+    def visible_text(self):
+        """她现在能想起来的内容；有事实过期时，正文里还留着过期部分，不能拿来展示。"""
+        return "\n".join(self.metadata["key_facts"]) if self.expired else self.record["text"]
+
+
+@dataclass(frozen=True)
 class Backend:
     engine: object
     scope: str
@@ -63,13 +76,16 @@ class Backend:
                 if rest.partition(":")[0] in {"FriendMessage", "PrivateMessage"}:
                     return None
 
-        # Rebuilding a parent with expired/forgotten atoms would revive their old facts.
-        count = await self.engine.count_memory_atoms(memory_id)
-        if count or metadata.get("atom_types"):
+        # replace_memory 会按 key_facts 重建全部事实。这里只留仍有效的，过期或被遗忘的不会因纠正复活。
+        if metadata.get("atom_types") or await self.engine.count_memory_atoms(memory_id):
             live = await self.engine.resolve_live_facts(memory_id, record["text"], metadata)
-            if not live or len(live) != count:
+            if not live:
                 return None
-        return record, metadata
+            known = metadata.get("key_facts")
+            known = {str(fact).strip() for fact in known} - {""} if isinstance(known, list) else set()
+            metadata = {**metadata, "key_facts": live}
+            return Memory(record, metadata, True, len(known - set(live)))
+        return Memory(record, metadata, False, 0)
 
 
 @asynccontextmanager
@@ -103,8 +119,12 @@ async def living_memory(event):
     access = await resolve_event_memory_access(config, plugin.context, event)
     if not access.allowed:
         raise CorrectionError("当前会话没有访问 LivingMemory 的权限。")
-    with adapter_access(config, event, write=True):
-        yield Backend(engine, access.scope or origin, access.persona_id, origin)
+    # 2.15 起 persona_id 恒为当前人格，是否按人格过滤看 recall_persona_id；更早的版本只有前者。
+    persona = getattr(access, "recall_persona_id", access.persona_id)
+    # 用读取范围，与 LivingMemory 自带的遗忘工具一致。写入范围只认标了本适配器的记忆，
+    # 导入的和早期的记忆没有这个标记，会一条都找不到。
+    with adapter_access(config, event):
+        yield Backend(engine, access.scope or origin, persona, origin)
 
 
 @dataclass(frozen=True)
@@ -120,7 +140,7 @@ class Selection:
 class Draft:
     code: str
     memory_id: int
-    record: dict
+    memory: Memory
     backend: Backend
     text: str
     metadata: dict
@@ -170,8 +190,8 @@ class Corrections:
                 self.selections[key] = Selection(records, backend, event, request_text, self.clock() + TTL_SECONDS)
             if request_text and len(records) == 1:
                 memory_id = next(iter(records))
-                return self._details(memory_id, *records[memory_id])
-            lines = [f"#{mid}  {_clip(record['text'])}" for mid, (record, _) in records.items()]
+                return self._details(memory_id, records[memory_id])
+            lines = [f"#{mid}  {_clip(memory.visible_text)}" for mid, memory in records.items()]
             if request_text:
                 lines.append("找到多条。请你先回「选 #编号」，我再给你看拟修改的内容。")
             else:
@@ -179,9 +199,12 @@ class Corrections:
             return "\n".join(lines)
 
     @staticmethod
-    def _details(memory_id, record, metadata):
-        data = {"正文": record["text"]}
+    def _details(memory_id, memory):
+        metadata = memory.metadata
+        data = {} if memory.expired else {"正文": memory.record["text"]}
         for field, label in EDITABLE_FIELDS.items():
+            if memory.expired and field not in ("key_facts", "topics"):
+                continue
             if isinstance(metadata.get(field), (str, list)):
                 data[label] = metadata[field]
         encoded = json.dumps(data, ensure_ascii=False)
@@ -201,12 +224,12 @@ class Corrections:
             loaded = await backend.read(memory_id)
             if not loaded:
                 raise CorrectionError("这条记忆在当前范围内不可编辑。")
-            record, metadata = loaded
-            if request_text and record != selected.records[memory_id][0]:
+            record, metadata = loaded.record, loaded.metadata
+            if request_text and loaded != selected.records[memory_id]:
                 self.selections.pop(key, None)
                 raise CorrectionError("原记忆已经变化，请重新查找。")
             if request_text and not before and not after:
-                return self._details(memory_id, record, metadata)
+                return self._details(memory_id, loaded)
             if not before or not after or before == after or max(len(before), len(after)) > 500:
                 raise CorrectionError("请提供不同的旧片段和新片段，每段 1 到 500 字。")
             if request_text and after not in request_text and after not in selected.request_text:
@@ -228,13 +251,24 @@ class Corrections:
                 if replacement != original:
                     updated[field] = replacement
                     changes[label] = (original, replacement)
+            facts = updated.get("key_facts")
+            if isinstance(facts, list) and all(isinstance(item, str) for item in facts):
+                # LivingMemory 重建时会去掉空白，读回时去重；先统一，写入后才能核对。
+                updated["key_facts"] = list(dict.fromkeys(item.strip() for item in facts if item.strip()))
             if not changes:
                 raise CorrectionError("找不到完全匹配的旧片段。请引用记忆里的原话。")
+            if loaded.has_atoms and "关键事实" not in changes:
+                # 她回忆时只用有效的事实，只改正文等于没改。
+                raise CorrectionError("旧片段不在仍有效的事实里，可能已经过期。请引用关键事实里的原话。")
 
             code = secrets.token_hex(4).upper()
             lines = [f"记忆 #{memory_id} 的更正预览"]
             for label, (old, new) in changes.items():
                 lines.append(f"{label}原文\n{_summary(old)}\n{label}更正后\n{_summary(new)}")
+            if loaded.expired:
+                lines.append(f"另有 {loaded.expired} 条事实已过期，更正后也不会恢复。")
+            if metadata.get("key_facts"):
+                lines.append("这条记忆里的事实会从更正时起重新计算有效期。")
             lines.append(f"请在 10 分钟内发送 /记忆纠正 确认 {code} 或 /记忆纠正 取消 {code}")
             preview = "\n\n".join(lines)
             if len(preview) > MAX_PREVIEW_CHARS:
@@ -242,7 +276,7 @@ class Corrections:
             if send:
                 await send(preview)
             updated["update_reason"] = "搭档在私聊确认记忆纠正"
-            self.drafts[key] = Draft(code, memory_id, record, backend, text, updated, self.clock() + TTL_SECONDS)
+            self.drafts[key] = Draft(code, memory_id, loaded, backend, text, updated, self.clock() + TTL_SECONDS)
             self.selections.pop(key, None)
             return "预览已发给搭档，等待搭档用指令确认。" if send else preview
 
@@ -267,7 +301,7 @@ class Corrections:
                     del self.drafts[key]
                     raise CorrectionError("记忆范围或服务已经变化，请重新预览。")
                 loaded = await backend.read(draft.memory_id)
-                if not loaded or loaded[0] != draft.record:
+                if loaded != draft.memory:
                     del self.drafts[key]
                     raise CorrectionError("原记忆已经变化，请重新预览。")
                 del self.drafts[key]
@@ -290,8 +324,8 @@ class Corrections:
             updated = await backend.read(memory_id)
             previous = await backend.engine.get_memory_record(draft.memory_id)
             if (
-                not updated or updated[0]["text"] != draft.text or previous
-                or any(updated[1].get(field) != draft.metadata.get(field) for field in EDITABLE_FIELDS)
+                not updated or updated.record["text"] != draft.text or previous
+                or any(updated.metadata.get(field) != draft.metadata.get(field) for field in EDITABLE_FIELDS)
             ):
                 return "记忆更正的结果无法核对，请先在 LivingMemory 面板查看当前记录。"
         except Exception as exc:

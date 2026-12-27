@@ -1,6 +1,6 @@
 name: astrbot_plugin_memory_correction
 display_name: 大肥鱼的记忆纠正
 desc: 搭档在私聊里查找和预览纠正，确认后由 LivingMemory 更新记忆及索引
-version: v1.0.0
+version: v1.0.1
 author: dafeiyu-tools
 astrbot_version: ">=4.29.0,<5"

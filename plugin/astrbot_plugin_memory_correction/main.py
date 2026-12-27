@@ -13,8 +13,11 @@ from .correction import CorrectionError, Corrections
 
 COMMAND = "记忆纠正"
 INTENT = re.compile(
-    r"^(?:(?:大肥鱼|伽拉忒亚)[，,、：:\s]+)?"
-    r"(?:(?:你|刚才)?记(?:错|反|混)了|你把.{1,70}记(?:错|反)了|(?:请|麻烦)?帮我(?:纠正|更正|改正|改一下)记忆)"
+    r"^(?:(?:大肥鱼|伽拉忒亚)[，,、：:\s]*)?"
+    r"(?:(?:你|刚才|刚刚|那次|上次|好像|可能|应该|是不是|又|都){0,4}记(?:错|反|混)(?:人|名字)?(?:了|啦|咯|喽)"
+    r"|你(?:好像|可能|应该|是不是|又){0,2}(?:搞|弄)(?:错|反|混)(?:人|名字)?(?:了|啦|咯|喽)"
+    r"|你把.{1,70}(?:记|搞|弄)(?:错|反|混)(?:了|啦|咯|喽)"
+    r"|(?:请|麻烦)?(?:你)?帮我(?:纠正|更正|改正|改一下)(?:一下)?记忆)"
 )
 CHOICE = re.compile(r"^选(?:第)?\s*#?([1-9][0-9]{0,18})\s*(?:[，。！,.!]|$)")
 MEMORY_ID = re.compile(r"#?([1-9][0-9]{0,18})")
@@ -35,7 +38,7 @@ def user_text(event):
     return re.sub(r"^\[(?:搭档|群友)[^\]\r\n]{0,40}\]\s*", "", text)
 
 
-@register("astrbot_plugin_memory_correction", "dafeiyu-tools", "搭档私聊确认后纠正 LivingMemory 记忆", "1.0.0")
+@register("astrbot_plugin_memory_correction", "dafeiyu-tools", "搭档私聊确认后纠正 LivingMemory 记忆", "1.0.1")
 class MemoryCorrectionPlugin(Star):
     def __init__(self, context: Context):
         super().__init__(context)
