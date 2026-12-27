@@ -11,7 +11,9 @@ services:
       context: ../deploy
       dockerfile: Dockerfile
     image: dafeiyu-astrbot:windows
-    restart: unless-stopped
+    # 自己出错退出会重启，但 Docker 重新打开时不自动拉起：异常关机后由启动脚本先补一份备份再启动，
+    # 也避免只开 Docker 就把她带上线。上线一律用 启动大肥鱼.ps1。
+    restart: on-failure
     # AstrBot 在容器里是 PID 1，只接管了 SIGINT。Docker 默认发 SIGTERM，PID 1 不处理就会忽略，
     # docker stop 只能等满超时后强杀（137）。改发 SIGINT，让它走自己的退出流程。
     stop_signal: SIGINT
@@ -56,8 +58,11 @@ services:
       - ../deploy/patches/waking_check_stage.py:/AstrBot/astrbot/core/pipeline/waking_check/stage.py:ro
       # 限流只数真正的消息：“正在输入”等通知事件不计数、不排队
       - ../deploy/patches/rate_limit_stage.py:/AstrBot/astrbot/core/pipeline/rate_limit_check/stage.py:ro
+      # 白名单只管群：id_whitelist 里填群号，私聊不受限制（由下面的环境变量打开）
+      - ../deploy/patches/whitelist_check_stage.py:/AstrBot/astrbot/core/pipeline/whitelist_check/stage.py:ro
     environment:
       - TZ=${TZ:-Asia/Shanghai}
+      - DAFEIYU_WHITELIST_PRIVATE_PASS=${DAFEIYU_WHITELIST_PRIVATE_PASS:-1}
 
   napcat:
     # NapCat 已于 2026-11-12 删库停更，Docker Hub 镜像下架。本镜像来自备份

@@ -313,6 +313,18 @@ ev = _InEvent("123456", "主号", private=True, text="")
 asyncio.run(plugin.inbound_face_to_text(ev))
 check("identity-tag: private-empty", ev.message_str == "", repr(ev.message_str))
 
+# 群里真被叫到（“大肥鱼”前缀去掉后为空）才补「喊了你一声」
+ev = _InEvent("222", "小明", group="g1", text="")
+ev.is_at_or_wake_command = True
+asyncio.run(plugin.inbound_face_to_text(ev))
+check("identity-tag: group-called-empty", ev.message_str == "[小明(222)] （喊了你一声）", repr(ev.message_str))
+
+# 点别的机器人按钮发出的空消息：is_wake 被别的插件过滤器置真，但没叫她，不能补
+ev = _InEvent("222", "小明", group="g1", text="")
+ev.is_at_or_wake_command = False
+asyncio.run(plugin.inbound_face_to_text(ev))
+check("identity-tag: group-button-empty", ev.message_str == "", repr(ev.message_str))
+
 print()
 if failures:
     print("结果：%d 项失败" % len(failures))

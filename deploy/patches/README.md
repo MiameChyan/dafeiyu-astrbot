@@ -15,6 +15,8 @@
 - `dafeiyu_hooks.py`：挂钩点注册表（不依赖 AstrBot），挂到 `astrbot/core/dafeiyu_hooks.py`，接口见文件头注释。
   原为自建记忆系统而写（该项目已归档），现留给 TRPG 插件做骰子分流与消息观察；没有插件注册回调时什么也不做
 - `waking_check_stage.py`：唤醒判定前调用入站观察回调（挂到 `astrbot/core/pipeline/waking_check/stage.py`）
+- `rate_limit_stage.py`：限流只数真正的消息，“正在输入”等通知不计数、不排队
+- `whitelist_check_stage.py`：环境变量 `DAFEIYU_WHITELIST_PRIVATE_PASS` 打开时，白名单只管群，私聊一律放行（compose 默认打开）。白名单为空时行为与原版相同
 
 线上没有配置语音合成时，`dashscope_tts.py` 和 `stage.py` 里的语音部分不起作用，保留给以后接入语音。
 
