@@ -9,15 +9,24 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 SHELL = shutil.which("powershell") or shutil.which("pwsh")
 ASTR = "a" * 64
 NAP = "b" * 64
+STARTUP = r"^dafeiyu-data-\d{8}-\d{6}-startup\.tgz$"
+
+
+def docker_time(epoch, offset=0):
+    """Docker 的时间格式：9 位小数；offset 为时区小时数。"""
+    base = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(epoch + offset * 3600))
+    return base + ".123456789" + (f"+{offset:02d}:00" if offset else "Z")
 
 HARNESS = r'''
 $ErrorActionPreference = 'Stop'
@@ -71,6 +80,19 @@ function docker {
         if ($cfg.noVolume) { $global:LASTEXITCODE = 1 }
         return
     }
+    if ($a[0] -eq 'inspect' -and $a -contains '--type=volume') {
+        if ($cfg.noVolume) { $global:LASTEXITCODE = 1 }
+        return
+    }
+    if ($a[0] -eq 'run' -and $joined -like '*target=/out*') {
+        # 备份：在绑定到 /out 的宿主目录里留下脚本指定的临时文件
+        $bind = @($a | Where-Object { $_ -like 'type=bind,*target=/out' })[0]
+        $out = $bind -replace '^type=bind,source=', '' -replace ',target=/out$', ''
+        if (-not $cfg.backupNoFile) { [IO.File]::WriteAllText((Join-Path $out $a[-1]), 'new') }
+        if ($cfg.startsDuringBackup) { $global:DFTestAstrRunning = $true }
+        if ($cfg.backupFail) { $global:LASTEXITCODE = 2; 'No space left on device' }
+        return
+    }
     if ($a[0] -eq 'run') {
         if ($cfg.emptyVolume) { $global:LASTEXITCODE = 1 }
         return
@@ -99,9 +121,12 @@ function docker {
         $isAstr = $a[-1] -eq ('a' * 64)
         $running = if ($isAstr) { $global:DFTestAstrRunning } else { $global:DFTestNapRunning }
         $exitCode = if ($global:DFTestStoppedAstr -and $isAstr -and $cfg.killed) { 137 } else { 0 }
-        @{Running=$running; Paused=[bool]$cfg.paused; Restarting=$false;
+        $state = @{Running=$running; Paused=[bool]$cfg.paused; Restarting=$false;
           Status=$(if ($running) {'running'} else {'exited'});
-          ExitCode=$exitCode; OOMKilled=$false} | ConvertTo-Json -Compress
+          ExitCode=$exitCode; OOMKilled=$false}
+        if ($cfg.startedAt) { $state.StartedAt = $cfg.startedAt }
+        if ($cfg.finishedAt) { $state.FinishedAt = $cfg.finishedAt }
+        $state | ConvertTo-Json -Compress
         return
     }
     if ($a[0] -eq 'port') { '127.0.0.1:16185'; return }
@@ -170,6 +195,7 @@ function Stop-Process {
 function Start-Process {
     param($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle, [switch]$PassThru)
     Record 'start-process' @{path=$FilePath; args=@($ArgumentList); style=$WindowStyle; cwd=$WorkingDirectory}
+    if ($FilePath -like '*ollama app.exe') { $cfg.ollamaDown = [bool]$cfg.ollamaBroken; return }
     if ($FilePath -eq 'powershell.exe') {
         $global:DFTestOpenQQLaunched = $true
         $global:DFTestOpenQQProbes = 0
@@ -181,6 +207,10 @@ function Start-Process {
 }
 function Invoke-WebRequest {
     param($Uri, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction)
+    if ([string]$Uri -like '*:11434/*') {
+        if ($cfg.ollamaDown) { throw 'Ollama unavailable' }
+        return [pscustomobject]@{StatusCode=200}
+    }
     Record 'http' ([string]$Uri)
     if ($cfg.panelFail) { throw 'Panel unavailable' }
     [pscustomobject]@{StatusCode=200}
@@ -241,6 +271,18 @@ class WindowsLifecycleTests(unittest.TestCase):
                 shutil.copy2(ROOT / "deploy-windows" / name, kit / name)
             if not cfg.get("noOpenQQDir"):
                 (kit / ".env").write_text(f"TZ=Asia/Shanghai\nOPENQQ_DIR={openqq}\n", encoding="utf-8")
+            backups = kit / "backups"
+            for name in cfg.get("oldBackups", []):
+                backups.mkdir(exist_ok=True)
+                (backups / name).write_text("old", encoding="utf-8")
+                if name in cfg.get("backupTimes", {}):
+                    os.utime(backups / name, (cfg["backupTimes"][name],) * 2)
+            for name in cfg.get("hostDirs", []):
+                (kit / "data" / name).mkdir(parents=True)
+            if cfg.get("backupDir"):
+                with (kit / ".env").open("a", encoding="utf-8") as f:
+                    f.write(f"BACKUP_DIR={folder / cfg['backupDir']}\n")
+                backups = folder / cfg["backupDir"]
             if cfg["watchdog"] != "missing":
                 (kit / "logs").mkdir()
                 (kit / "logs" / "watchdog.pid").write_text("4242", encoding="utf-8")
@@ -250,7 +292,11 @@ class WindowsLifecycleTests(unittest.TestCase):
             harness.write_text(HARNESS, encoding="utf-8-sig")
             events_path = folder / "events.jsonl"
             env = dict(os.environ, DF_TEST_CONFIG=str(config), DF_TEST_EVENTS=str(events_path),
-                       DF_TEST_OPENQQ=str(openqq))
+                       DF_TEST_OPENQQ=str(openqq), LOCALAPPDATA=str(folder / "local"))
+            if cfg.get("ollamaInstalled"):
+                app = folder / "local" / "Programs" / "Ollama" / "ollama app.exe"
+                app.parent.mkdir(parents=True)
+                app.write_text("stub", encoding="utf-8")
             # These tests must never inherit a real remote Docker override or OpenQQ location.
             env.pop("DOCKER_HOST", None)
             env.pop("OPENQQ_DIR", None)
@@ -259,6 +305,7 @@ class WindowsLifecycleTests(unittest.TestCase):
             result = subprocess.run([SHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(harness)],
                                     capture_output=True, encoding="utf-8", errors="replace", env=env, timeout=30)
             events = [json.loads(line) for line in events_path.read_text(encoding="utf-8-sig").splitlines()] if events_path.exists() else []
+            self.backups = {f.name: f.read_text(encoding="utf-8") for f in backups.iterdir()} if backups.exists() else {}
             return result, events
 
     def commands(self, events):
@@ -362,7 +409,200 @@ class WindowsLifecycleTests(unittest.TestCase):
                 result, _ = self.run_case(**scenario)
                 self.assert_failed(result)
 
+    # ---------- 关闭时备份数据卷 ----------
+
+    def backup_runs(self, events):
+        return [c for c in self.commands(events) if c[0] == "run" and any("target=/out" in a for a in c)]
+
+    def test_stop_backs_up_volume_after_exit_and_before_docker_quits(self):
+        result, events = self.run_case(hostDirs=["config", "plugins"])
+        self.assert_ok(result)
+        commands = self.commands(events)
+        runs = self.backup_runs(events)
+        self.assertEqual(len(runs), 1)
+        at = commands.index(runs[0])
+        self.assertLess(next(i for i, c in enumerate(commands) if c[0] == "stop"), at)
+        self.assertLess(at, next(i for i, c in enumerate(commands) if c[:2] == ["desktop", "stop"]))
+        self.assertIn("type=volume,source=dafeiyu-astrbot-data,target=/d,readonly", runs[0])
+        for name in ("config", "plugins"):
+            self.assertTrue(any(a.endswith(f"target=/h/host-{name},readonly") for a in runs[0]))
+        self.assertEqual(len(self.backups), 1)
+        name, content = next(iter(self.backups.items()))
+        self.assertRegex(name, r"^dafeiyu-data-\d{8}\.tgz$")
+        self.assertEqual(content, "new")
+
+    def test_backup_keeps_newest_seven_and_never_touches_other_files(self):
+        old = [f"dafeiyu-data-202001{d:02d}.tgz" for d in range(1, 10)]
+        result, _ = self.run_case(oldBackups=old + ["手动备份.tgz", "dafeiyu-data-keep.tgz"])
+        self.assert_ok(result)
+        self.assertLessEqual({"手动备份.tgz", "dafeiyu-data-keep.tgz"}, set(self.backups))
+        dated = sorted(n for n in self.backups if n[13:21].isdigit())
+        self.assertEqual(len(dated), 7)
+        self.assertEqual(dated[:6], old[3:])
+
+    def test_failed_backup_keeps_old_ones_and_docker(self):
+        old = [f"dafeiyu-data-202001{d:02d}.tgz" for d in range(1, 10)]
+        for scenario in ({"backupFail": True}, {"backupNoFile": True}):
+            with self.subTest(scenario=scenario):
+                result, events = self.run_case(oldBackups=old, **scenario)
+                self.assert_failed(result)
+                self.assertIn("备份", result.stdout + result.stderr)
+                self.assertEqual(set(self.backups), set(old))
+                self.assertFalse(any(c[:2] == ["desktop", "stop"] for c in self.commands(events)))
+
+    def test_no_backup_after_forced_kill_or_without_volume(self):
+        result, events = self.run_case(killed=True)
+        self.assert_failed(result)
+        self.assertFalse(self.backup_runs(events))
+        # docker run 会顺手新建不存在的卷，所以没有卷时不能走到备份
+        result, events = self.run_case(noVolume=True)
+        self.assert_ok(result)
+        self.assertFalse(self.backup_runs(events))
+        self.assertIn("没有备份", result.stdout)
+
+    def test_backup_dir_can_be_changed_in_env(self):
+        result, _ = self.run_case(backupDir="别处 备份")
+        self.assert_ok(result)
+        self.assertEqual(len(self.backups), 1)
+
+    # ---------- 启动前补备份 ----------
+
+    def startup_case(self, finished_ago=3600, backup_ago=None, name="dafeiyu-data-20200101.tgz", **overrides):
+        """容器已退出；finished_ago / backup_ago 是距现在的秒数。"""
+        now = time.time()
+        cfg = dict(running=False, startedAt=docker_time(now - finished_ago - 3600),
+                   finishedAt=docker_time(now - finished_ago))
+        if backup_ago is not None:
+            cfg.update(oldBackups=[name], backupTimes={name: now - backup_ago})
+        cfg.update(overrides)
+        return self.run_case("Start", **cfg)
+
+    def startup_backups(self):
+        return [n for n in self.backups if re.match(STARTUP, n)]
+
+    def assert_started(self, result, events):
+        self.assert_ok(result)
+        self.assertTrue(any(c[0] == "compose" and "up" in c for c in self.commands(events)))
+
+    def test_start_backs_up_unsaved_data_before_astrbot_comes_up(self):
+        result, events = self.startup_case(finished_ago=3600, backup_ago=7200, hostDirs=["config"])
+        self.assert_started(result, events)
+        commands, runs = self.commands(events), self.backup_runs(events)
+        self.assertEqual(len(runs), 1)
+        up = next(i for i, c in enumerate(commands) if c[0] == "compose" and "up" in c)
+        self.assertLess(next(i for i, c in enumerate(commands) if "/d/data_v4.db" in c), commands.index(runs[0]))
+        self.assertLess(commands.index(runs[0]), up)
+        self.assertIn("type=volume,source=dafeiyu-astrbot-data,target=/d,readonly", runs[0])
+        self.assertTrue(any(a.endswith("target=/h/host-config,readonly") for a in runs[0]))
+        self.assertEqual(len(self.startup_backups()), 1)
+        self.assertEqual(self.backups[self.startup_backups()[0]], "new")
+        self.assertEqual(len(self.backups), 2)  # 旧的一份 + 启动备份，没有残留临时文件
+
+    def test_start_skips_backup_when_nothing_changed_since_last_one(self):
+        cases = ({"name": "dafeiyu-data-20200101.tgz"}, {"name": "dafeiyu-data-20200101-120000-startup.tgz"},
+                 # 同一时刻的 +08:00 写法：按字面比会晚 8 小时
+                 {"finishedAt": docker_time(time.time() - 3600, 8)})
+        for scenario in cases:
+            with self.subTest(scenario=scenario):
+                result, events = self.startup_case(finished_ago=3600, backup_ago=3000, **scenario)
+                self.assert_started(result, events)
+                self.assertFalse(self.backup_runs(events))
+                self.assertIn("不重复备份", result.stdout)
+
+    def test_start_backs_up_when_unsure(self):
+        now = time.time()
+        zero = "0001-01-01T00:00:00Z"
+        manual = "dafeiyu-data-20261222-导入前.tgz"
+        cases = {
+            "容器不存在": dict(missing="astrbot", backup_ago=10),
+            "FinishedAt 零值": dict(finishedAt=zero, backup_ago=10),
+            "FinishedAt 缺失": dict(finishedAt=None, backup_ago=10),
+            "FinishedAt 无法解析": dict(finishedAt="???", backup_ago=10),
+            "退出时间早于启动时间": dict(startedAt=docker_time(now - 60), backup_ago=10),
+            "没有任何备份": dict(),
+            "只有手动文件": dict(backup_ago=10, name=manual),
+            "备份时间在未来": dict(backup_ago=-86400),
+        }
+        for label, scenario in cases.items():
+            with self.subTest(label):
+                result, events = self.startup_case(**scenario)
+                self.assert_started(result, events)
+                self.assertEqual(len(self.backup_runs(events)), 1)
+                self.assertEqual(len(self.startup_backups()), 1)
+
+    def test_start_never_backs_up_running_container(self):
+        result, events = self.startup_case(running=True, finished_ago=3600, backup_ago=7200)
+        self.assert_started(result, events)
+        self.assertFalse(self.backup_runs(events))
+        # Docker 开机自动拉起她时补不了备份，要让人知道
+        self.assertIn("没有备份", result.stdout + result.stderr)
+        result, events = self.startup_case(running=True, finished_ago=3600, backup_ago=3000)
+        self.assert_started(result, events)
+        self.assertFalse(self.backup_runs(events))
+        self.assertNotIn("没有备份", result.stdout + result.stderr)
+
+    def test_startup_backup_is_dropped_if_astrbot_starts_meanwhile(self):
+        result, events = self.startup_case(startsDuringBackup=True, backup_ago=7200)
+        self.assert_started(result, events)
+        self.assertEqual(len(self.backup_runs(events)), 1)
+        self.assertEqual(set(self.backups), {"dafeiyu-data-20200101.tgz"})
+
+    def test_startup_backup_never_replaces_todays_and_has_its_own_retention(self):
+        # 前后两天都放上，跨零点也成立
+        days = [time.strftime("%Y%m%d", time.localtime(time.time() + d * 86400)) for d in (-1, 0, 1)]
+        daily = [f"dafeiyu-data-202001{d:02d}.tgz" for d in range(1, 7)] + [f"dafeiyu-data-{d}.tgz" for d in days]
+        startup = [f"dafeiyu-data-202001{d:02d}-120000-startup.tgz" for d in range(1, 6)]
+        manual = ["dafeiyu-data-20261222-导入前.tgz", "dafeiyu-data-20200101-startup.tgz", "手动.tgz"]
+        files = daily + startup + manual
+        old = time.time() - 86400
+        result, events = self.startup_case(oldBackups=files, backupTimes={n: old for n in files})
+        self.assert_started(result, events)
+        for name in daily + manual:
+            self.assertEqual(self.backups.get(name), "old", name)
+        kept = sorted(self.startup_backups())
+        self.assertEqual(len(kept), 3)
+        self.assertEqual(kept[:2], startup[-2:])
+        self.assertEqual(self.backups[kept[2]], "new")
+        # 关闭时只清理按天的那一组
+        result, _ = self.run_case(oldBackups=files)
+        self.assert_ok(result)
+        self.assertLessEqual(set(startup + manual), set(self.backups))
+        self.assertEqual(len([n for n in self.backups if re.match(r"^dafeiyu-data-\d{8}\.tgz$", n)]), 7)
+
+    def test_failed_startup_backup_warns_but_still_starts(self):
+        for scenario in ({"backupFail": True}, {"backupNoFile": True}):
+            with self.subTest(scenario=scenario):
+                result, events = self.startup_case(backup_ago=7200, **scenario)
+                self.assert_started(result, events)
+                self.assertIn("启动前的备份没有成功", result.stdout + result.stderr)
+                self.assertEqual(self.backups, {"dafeiyu-data-20200101.tgz": "old"})
+
     # ---------- 启动：容器与数据卷 ----------
+
+    def ollama_launches(self, events):
+        return [e for e in events if e["kind"] == "start-process" and e["value"]["path"].endswith("ollama app.exe")]
+
+    def test_start_opens_ollama_only_when_it_is_down(self):
+        result, events = self.run_case("Start", running=False, ollamaDown=True, ollamaInstalled=True)
+        self.assert_ok(result)
+        self.assertEqual(len(self.ollama_launches(events)), 1)
+        self.assertNotIn("Ollama 没有运行", result.stdout)
+        result, events = self.run_case("Start", running=False, ollamaInstalled=True)
+        self.assert_ok(result)
+        self.assertFalse(self.ollama_launches(events))
+
+    def test_missing_or_broken_ollama_only_warns(self):
+        for extra in ({}, {"ollamaInstalled": True, "ollamaBroken": True}):
+            with self.subTest(extra=extra):
+                result, events = self.run_case("Start", running=False, ollamaDown=True, **extra)
+                self.assert_ok(result)
+                self.assertIn("Ollama 没有运行", result.stdout + result.stderr)
+                self.assertIn("大肥鱼已启动", result.stdout)
+
+    def test_docker_restart_does_not_bring_astrbot_up_before_the_backup(self):
+        text = (ROOT / "deploy-windows" / "compose.yaml").read_text(encoding="utf-8")
+        astrbot = text.split("  astrbot:", 1)[1].split("  napcat:", 1)[0]
+        self.assertIn("restart: on-failure", astrbot)
 
     def test_start_boots_docker_and_brings_up_only_astrbot(self):
         result, events = self.run_case("Start", engine=False, desktop=False, running=False)

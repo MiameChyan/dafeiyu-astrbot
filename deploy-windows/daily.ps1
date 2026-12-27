@@ -20,6 +20,8 @@ $pidFile = Join-Path $kit 'logs\watchdog.pid'
 $watchdogPath = Join-Path $kit 'watchdog.py'
 $dataVolume = 'dafeiyu-astrbot-data'
 $astrImage = 'dafeiyu-astrbot:windows'
+$backupKeep = 7
+$startupBackupKeep = 3
 $openQQStart = '(?i)main\.mjs"?\s+start\b'
 $openQQFailed = @{
     'failed'     = 'OpenQQ 启动失败'
@@ -74,6 +76,16 @@ function EnvValue([string]$Name) {
         }
     }
     $null
+}
+
+function UtcTime($Value) {
+    # PowerShell 7 的 ConvertFrom-Json 会把 ISO 时间直接转成 DateTime，5.1 则保留字符串。解析不了返回 $null。
+    if ($Value -is [DateTime]) { return $Value.ToUniversalTime() }
+    if (-not $Value) { return $null }
+    try {
+        [DateTime]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture,
+                          [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+    } catch { $null }
 }
 
 # ---------- 掉线监控 ----------
@@ -178,6 +190,138 @@ function AssertDataVolume {
     }
 }
 
+function BackupDir {
+    $dir = EnvValue 'BACKUP_DIR'
+    if ($dir) { $dir } else { Join-Path $kit 'backups' }
+}
+
+function BackupDataVolume([switch]$Startup, [string]$ContainerId) {
+    # 只在 AstrBot 没有运行时调用。备份放在 Docker 之外：清理 Docker 数据（Purge data）会连数据卷一起删。
+    # -Startup：启动前补的备份。上次可能是异常退出，数据未必完好，所以文件名带时分秒和 -startup，
+    # 不覆盖任何已有备份，也单独计数保留，不挤掉正常关闭时的备份。
+    # 先查卷：docker run 挂载不存在的卷时会顺手新建一个空卷。
+    if ((DockerResult @('inspect', '--type=volume', $dataVolume)).Code -ne 0) {
+        Write-Warning "数据卷 $dataVolume 不存在，这次没有备份。"
+        return
+    }
+    $dir = BackupDir
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $dir = (Resolve-Path -LiteralPath $dir).ProviderPath
+    if ($Startup) {
+        $name = 'dafeiyu-data-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-startup.tgz'
+        # 临时文件用固定名字：打包中途断电留下的残片，下次会被覆盖，不会越积越多。
+        $temp = 'dafeiyu-data-startup.tgz.partial'
+        $pattern = '^dafeiyu-data-\d{8}-\d{6}-startup\.tgz$'
+        $keep = $startupBackupKeep
+        $kept = "启动前备份保留最近 $keep 份"
+        $failure = '旧备份未动。'
+    } else {
+        $name = 'dafeiyu-data-' + (Get-Date -Format 'yyyyMMdd') + '.tgz'
+        $temp = "$name.partial"
+        $pattern = '^dafeiyu-data-\d{8}\.tgz$'
+        $keep = $backupKeep
+        $kept = "保留最近 $keep 天的"
+        $failure = '大肥鱼已正常停止、数据还在，但备份没有成功；旧备份未动，保留 Docker 以便重试。'
+    }
+    $mounts = @('--mount', "type=volume,source=$dataVolume,target=/d,readonly", '--mount', "type=bind,source=$dir,target=/out")
+    # 插件和插件配置在宿主机上、不进 git（含本地补丁），一起带上。
+    $hostDirs = @()
+    foreach ($item in @('config', 'plugins')) {
+        $source = Join-Path $kit "data\$item"
+        if (Test-Path -LiteralPath $source) {
+            $mounts += @('--mount', "type=bind,source=$source,target=/h/host-$item,readonly")
+            $hostDirs += "host-$item"
+        }
+    }
+    $extra = if ($hostDirs.Count) { ' -C /h ' + ($hostDirs -join ' ') } else { '' }
+    # 动漫资料包约 1.4 GB、可重新下载，不备份。打包后完整读一遍，并确认主库在里面。
+    $script = 'tar -czf /out/$1 --exclude=./plugin_data/astrbot_plugin_animerag -C /d .' + $extra +
+        ' && gzip -t /out/$1 && tar -tzf /out/$1 | grep -x ./data_v4.db > /dev/null'
+    Say "备份聊天数据到 $dir"
+    $result = DockerResult (@('run', '--rm', '--network', 'none') + $mounts +
+        @('--entrypoint', 'sh', $astrImage, '-c', $script, 'backup', $temp))
+    $tempPath = Join-Path $dir $temp
+    if ($result.Code -ne 0 -or -not (Test-Path -LiteralPath $tempPath) -or (Get-Item -LiteralPath $tempPath).Length -eq 0) {
+        Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        throw "$failure$($result.Text)"
+    }
+    # 打包期间她被别处拉起来（比如在 Docker Desktop 里点了启动）的话，这份可能前后不一致，不能留。
+    if ($ContainerId -and (ContainerState $ContainerId).Running) {
+        Remove-Item -LiteralPath $tempPath -Force -ErrorAction SilentlyContinue
+        throw "打包期间 AstrBot 被启动了，这份备份不可靠，已丢弃。$failure"
+    }
+    # 关闭时的备份同一天只留最后一份；新备份通过检查后才替换和清理旧的。
+    Move-Item -LiteralPath $tempPath -Destination (Join-Path $dir $name) -Force
+    @(Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -match $pattern } |
+        Sort-Object Name -Descending | Select-Object -Skip $keep) |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force }
+    Say "备份完成：$name（$kept）"
+}
+
+function LatestBackupTime {
+    # 只认脚本自己生成的备份；手动放的文件可能是任何时候的数据，不算。
+    # 修改时间在未来说明时钟或文件有问题，也不算，免得一直误判成“已备份”。
+    $dir = BackupDir
+    if (-not (Test-Path -LiteralPath $dir)) { return $null }
+    $limit = [DateTime]::UtcNow.AddMinutes(5)
+    @(Get-ChildItem -LiteralPath $dir -File | Where-Object {
+        $_.Name -match '^dafeiyu-data-\d{8}(-\d{6}-startup)?\.tgz$' -and $_.Length -gt 0 -and $_.LastWriteTimeUtc -le $limit
+    } | ForEach-Object { $_.LastWriteTimeUtc } | Sort-Object -Descending) | Select-Object -First 1
+}
+
+function BackupBeforeStart([string]$Id, $State) {
+    # 上次没走安全关闭（直接关机、Docker 崩溃）就没有备份，启动前补一份。
+    # 判断：容器停下之后，数据卷不再变化；最近一份备份晚于容器退出时间，就说明已经备份过。
+    # 两边都换算成 UTC 再比。容器不存在、时间缺失或自相矛盾时一律备份。
+    # 任何失败都只警告：补备份不能妨碍她启动。
+    try {
+        $finished = $null
+        if ($State) {
+            $finished = UtcTime $State.FinishedAt
+            # Docker 用 0001-01-01 表示“没有退出过”
+            if ($finished -and $finished.Year -lt 2000) { $finished = $null }
+        }
+        $latest = LatestBackupTime
+        $saved = $finished -and $latest -and $latest -gt $finished
+        if ($State -and $State.Running) {
+            # SQLite 正在写，绝不打包。Docker 重启后会自动拉起异常退出的容器，这时只能提醒。
+            if ($finished -and -not $saved) {
+                Write-Warning 'AstrBot 已经在运行，上次退出后的数据没有备份，现在也不能备份。想补一份：先运行安全关闭脚本，再重新启动。'
+            }
+            return
+        }
+        $started = if ($State) { UtcTime $State.StartedAt } else { $null }
+        if ($saved -and -not ($started -and $started -gt $finished)) {
+            Say '上次停止后已经备份过，不重复备份'
+            return
+        }
+        Say '没有找到上次停止后的备份，启动前先补一份（数据多时要等几分钟）'
+        BackupDataVolume -Startup -ContainerId $Id
+    } catch {
+        Write-Warning "启动前的备份没有成功，继续启动。$($_.Exception.Message)"
+    }
+}
+
+function OllamaReady {
+    try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:11434/api/version' -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop; $true }
+    catch { $false }
+}
+
+function EnsureOllama {
+    # 长期记忆和知识库靠本机 Ollama 算向量；它没开时她照样能聊，只是想不起旧事，所以只提醒、不拦启动。
+    if (OllamaReady) { return }
+    $app = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama app.exe' }
+    if ($app -and (Test-Path -LiteralPath $app)) {
+        Say '启动 Ollama（长期记忆和知识库要用）'
+        try { $null = Start-Process -FilePath $app -WindowStyle Hidden -PassThru } catch { }
+        for ($i = 0; $i -lt 15; $i++) {
+            if (OllamaReady) { return }
+            Start-Sleep -Seconds 1
+        }
+    }
+    Write-Warning 'Ollama 没有运行：她能聊天，但长期记忆和知识库这次可能查不到。请手动打开 Ollama。'
+}
+
 function WaitPanel([string]$Id) {
     # 从实际映射取端口，兼容 .env 与进程环境变量覆盖，不猜默认端口。
     $port = DockerChecked @('port', $Id, '6185/tcp') '无法获取 AstrBot 面板端口'
@@ -218,17 +362,7 @@ function OpenQQStatus([string]$Dir) {
     if (-not (Test-Path -LiteralPath $path)) { return $null }
     try { $status = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { return $null }
-    $updated = $null
-    if ($status.updatedAt -is [DateTime]) {
-        # PowerShell 7 的 ConvertFrom-Json 会把 ISO 时间直接转成 DateTime
-        $updated = $status.updatedAt.ToUniversalTime()
-    } elseif ($status.updatedAt) {
-        try {
-            $updated = [DateTime]::Parse([string]$status.updatedAt, [Globalization.CultureInfo]::InvariantCulture,
-                                         [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
-        } catch { $updated = $null }
-    }
-    [pscustomobject]@{Phase=[string]$status.phase; Updated=$updated}
+    [pscustomobject]@{Phase=[string]$status.phase; Updated=(UtcTime $status.updatedAt)}
 }
 
 function LaunchOpenQQ([string]$Dir) {
@@ -312,10 +446,13 @@ function StartDaily {
     StopNapCatIfRunning
     AssertDataVolume
     $astr = ContainerId 'astrbot'
+    $state = $null
     if ($astr) {
         $state = ContainerState $astr
         if ($state.Paused -or $state.Restarting) { throw "AstrBot 容器状态异常（$($state.Status)），请在 Docker Desktop 中检查后重试。" }
     }
+    BackupBeforeStart $astr $state
+    EnsureOllama
     # up 只在 compose 配置变了时重建 AstrBot（比如改了挂载），否则只是启动/保持运行。
     # --no-deps / --no-build / --pull never：不碰 NapCat、不构建、不联网拉镜像。
     Say '启动 AstrBot（配置有变化时会按新配置重建容器，数据在数据卷里不受影响）'
@@ -348,6 +485,7 @@ function StopDaily {
     }
     if ($issues.Count -gt 0) { throw (($issues -join '；') + '。容器已停止，数据已保留；保留 Docker 以便检查。') }
     Say '大肥鱼已停止，聊天数据、配置、容器和镜像均保留'
+    BackupDataVolume
     $openQQ = $null
     try { $openQQ = OpenQQProcess } catch { $openQQ = $null }
     if ($openQQ) {
