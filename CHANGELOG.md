@@ -9,7 +9,9 @@
   - 判断：最近一份自动备份的修改时间晚于容器的 `State.FinishedAt`（都按 UTC 比）就跳过。容器不存在、`FinishedAt` 是零值或缺失、早于 `StartedAt`、没有备份、备份时间在未来，都当作没备份过。
   - 文件名是 `dafeiyu-data-日期-时分秒-startup.tgz`，不覆盖当天已有的备份；单独保留最近 3 份，不占关闭备份的 7 天。两种清理都只认各自的完整文件名，手动放的文件不动。
   - 容器在运行时绝不打包；打包期间她被别处启动，这份就丢弃。补备份失败只警告，照常启动。卷内的 `-wal`/`-shm` 原样打包，不改库文件。
-  - 已知缺口：compose 是 `restart: unless-stopped`，异常退出后 Docker 一启动就可能先把她拉起来，这时补不了，脚本只在能确认没备份时提醒。
+  - compose 的 astrbot 从 `restart: unless-stopped` 改为 `on-failure`：原来异常关机后 Docker 一启动就先把她拉起来，来不及备份。现在只打开 Docker Desktop 不会让她上线，必须用 `启动大肥鱼.ps1`；下次启动会按新配置重建容器。
+- 启动时检查本机 Ollama，没开就打开它；打不开只提醒。长期记忆和知识库都靠它算向量。
+- `deploy-windows/repair_settings.py`：一次性修正线上设置。硅基流动 key 失效后，热梗词典的向量改用本机 bge-m3（旧向量余弦平均 0.99，不用重建），两个知识库去掉重排；打开文件日志、群聊图片描述（`deepseek-flash`）；group_chat_plus 跳过点号指令。默认只列出改动，`--apply` 才写，写前留备份。
   - 验证：`tests/test_windows_lifecycle.py` 新增 7 项（在旧 `daily.ps1` 上全部失败），Docker 是模拟的，没有在真实数据卷上跑过启动备份。
 - 恢复步骤见 `deploy-windows/日常启停.md`。真实数据卷上的备份和恢复要等重建后验证。
 

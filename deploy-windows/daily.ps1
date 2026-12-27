@@ -302,6 +302,26 @@ function BackupBeforeStart([string]$Id, $State) {
     }
 }
 
+function OllamaReady {
+    try { $null = Invoke-WebRequest -Uri 'http://127.0.0.1:11434/api/version' -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop; $true }
+    catch { $false }
+}
+
+function EnsureOllama {
+    # 长期记忆和知识库靠本机 Ollama 算向量；它没开时她照样能聊，只是想不起旧事，所以只提醒、不拦启动。
+    if (OllamaReady) { return }
+    $app = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\Ollama\ollama app.exe' }
+    if ($app -and (Test-Path -LiteralPath $app)) {
+        Say '启动 Ollama（长期记忆和知识库要用）'
+        try { $null = Start-Process -FilePath $app -WindowStyle Hidden -PassThru } catch { }
+        for ($i = 0; $i -lt 15; $i++) {
+            if (OllamaReady) { return }
+            Start-Sleep -Seconds 1
+        }
+    }
+    Write-Warning 'Ollama 没有运行：她能聊天，但长期记忆和知识库这次可能查不到。请手动打开 Ollama。'
+}
+
 function WaitPanel([string]$Id) {
     # 从实际映射取端口，兼容 .env 与进程环境变量覆盖，不猜默认端口。
     $port = DockerChecked @('port', $Id, '6185/tcp') '无法获取 AstrBot 面板端口'
@@ -432,6 +452,7 @@ function StartDaily {
         if ($state.Paused -or $state.Restarting) { throw "AstrBot 容器状态异常（$($state.Status)），请在 Docker Desktop 中检查后重试。" }
     }
     BackupBeforeStart $astr $state
+    EnsureOllama
     # up 只在 compose 配置变了时重建 AstrBot（比如改了挂载），否则只是启动/保持运行。
     # --no-deps / --no-build / --pull never：不碰 NapCat、不构建、不联网拉镜像。
     Say '启动 AstrBot（配置有变化时会按新配置重建容器，数据在数据卷里不受影响）'

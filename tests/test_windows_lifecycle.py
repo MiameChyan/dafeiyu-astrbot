@@ -195,6 +195,7 @@ function Stop-Process {
 function Start-Process {
     param($FilePath, $ArgumentList, $WorkingDirectory, $WindowStyle, [switch]$PassThru)
     Record 'start-process' @{path=$FilePath; args=@($ArgumentList); style=$WindowStyle; cwd=$WorkingDirectory}
+    if ($FilePath -like '*ollama app.exe') { $cfg.ollamaDown = [bool]$cfg.ollamaBroken; return }
     if ($FilePath -eq 'powershell.exe') {
         $global:DFTestOpenQQLaunched = $true
         $global:DFTestOpenQQProbes = 0
@@ -206,6 +207,10 @@ function Start-Process {
 }
 function Invoke-WebRequest {
     param($Uri, [switch]$UseBasicParsing, $TimeoutSec, $ErrorAction)
+    if ([string]$Uri -like '*:11434/*') {
+        if ($cfg.ollamaDown) { throw 'Ollama unavailable' }
+        return [pscustomobject]@{StatusCode=200}
+    }
     Record 'http' ([string]$Uri)
     if ($cfg.panelFail) { throw 'Panel unavailable' }
     [pscustomobject]@{StatusCode=200}
@@ -287,7 +292,11 @@ class WindowsLifecycleTests(unittest.TestCase):
             harness.write_text(HARNESS, encoding="utf-8-sig")
             events_path = folder / "events.jsonl"
             env = dict(os.environ, DF_TEST_CONFIG=str(config), DF_TEST_EVENTS=str(events_path),
-                       DF_TEST_OPENQQ=str(openqq))
+                       DF_TEST_OPENQQ=str(openqq), LOCALAPPDATA=str(folder / "local"))
+            if cfg.get("ollamaInstalled"):
+                app = folder / "local" / "Programs" / "Ollama" / "ollama app.exe"
+                app.parent.mkdir(parents=True)
+                app.write_text("stub", encoding="utf-8")
             # These tests must never inherit a real remote Docker override or OpenQQ location.
             env.pop("DOCKER_HOST", None)
             env.pop("OPENQQ_DIR", None)
@@ -569,6 +578,31 @@ class WindowsLifecycleTests(unittest.TestCase):
                 self.assertEqual(self.backups, {"dafeiyu-data-20200101.tgz": "old"})
 
     # ---------- 启动：容器与数据卷 ----------
+
+    def ollama_launches(self, events):
+        return [e for e in events if e["kind"] == "start-process" and e["value"]["path"].endswith("ollama app.exe")]
+
+    def test_start_opens_ollama_only_when_it_is_down(self):
+        result, events = self.run_case("Start", running=False, ollamaDown=True, ollamaInstalled=True)
+        self.assert_ok(result)
+        self.assertEqual(len(self.ollama_launches(events)), 1)
+        self.assertNotIn("Ollama 没有运行", result.stdout)
+        result, events = self.run_case("Start", running=False, ollamaInstalled=True)
+        self.assert_ok(result)
+        self.assertFalse(self.ollama_launches(events))
+
+    def test_missing_or_broken_ollama_only_warns(self):
+        for extra in ({}, {"ollamaInstalled": True, "ollamaBroken": True}):
+            with self.subTest(extra=extra):
+                result, events = self.run_case("Start", running=False, ollamaDown=True, **extra)
+                self.assert_ok(result)
+                self.assertIn("Ollama 没有运行", result.stdout + result.stderr)
+                self.assertIn("大肥鱼已启动", result.stdout)
+
+    def test_docker_restart_does_not_bring_astrbot_up_before_the_backup(self):
+        text = (ROOT / "deploy-windows" / "compose.yaml").read_text(encoding="utf-8")
+        astrbot = text.split("  astrbot:", 1)[1].split("  napcat:", 1)[0]
+        self.assertIn("restart: on-failure", astrbot)
 
     def test_start_boots_docker_and_brings_up_only_astrbot(self):
         result, events = self.run_case("Start", engine=False, desktop=False, running=False)
