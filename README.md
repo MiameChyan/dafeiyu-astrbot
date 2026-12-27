@@ -45,6 +45,7 @@ QQ 小号 ── 桌面 QQ NT + OpenQQ（宿主机）── 反向 WS 127.0.0.1:
 | [`plugin/astrbot_plugin_face_convert/`](plugin/astrbot_plugin_face_convert/) | 出站：表情名转真 QQ 表情、合并气泡、清理草稿和回声；入站：图片、语音、视频转述，给群聊消息加身份标记 |
 | [`plugin/astrbot_plugin_chat_rhythm/`](plugin/astrbot_plugin_chat_rhythm/) | 私聊连发合并（等对方说完再回）；纯表情包按概率不回 |
 | [`plugin/astrbot_plugin_schedule_awareness/`](plugin/astrbot_plugin_schedule_awareness/) | 把会话名下的定时任务注入系统提示词 |
+| [`plugin/astrbot_plugin_memory_correction/`](plugin/astrbot_plugin_memory_correction/) | 搭档私聊预览、确认后纠正长期记忆，写好了还没部署 |
 | [`plugin/astrbot_plugin_affective_core/`](plugin/astrbot_plugin_affective_core/) | 情感状态插件，写好了还没部署 |
 | [`lib/dafeiyu-shared/`](lib/dafeiyu-shared/) | TRPG 插件可能复用的基础库 |
 | [`persona/`](persona/) | 人设、人格提示词和课程文件 |
